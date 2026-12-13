@@ -563,3 +563,42 @@ pub fn SimulateDialog() -> impl IntoView {
     }
     .into_any()
 }
+
+/// Todas las deudas que debo, cada una con el pago mensual que escriba el usuario.
+#[component]
+pub fn CompareDialog() -> impl IntoView {
+    let state = state();
+    let lang = state.lang.get_untracked();
+    let t = texts(lang);
+    let data = state.data.get_untracked();
+    let payments = RwSignal::new(std::collections::BTreeMap::<uuid::Uuid, String>::new());
+    let compare = Memo::new(move |_| {
+        caudal_app_state::planning::compare_payoffs(&data, &payments.get(), today(), lang)
+    });
+    // Las filas se dibujan una vez; solo los resultados cambian al escribir.
+    let rows = compare.get_untracked().rows;
+    view! {
+        <h2>{t.compare_debts}</h2>
+        <p class="muted small">{t.compare_debts_hint}</p>
+        {rows.into_iter().map(|row| {
+            let id = row.debt_id;
+            let result = move || compare.with(|view| {
+                view.rows.iter().find(|row| row.debt_id == id).map(|row| (row.result_text.clone(), row.tone))
+            });
+            view! {
+                <div class="compare-row">
+                    <div><strong>{row.title}</strong>" "<span class="muted small">{format!("{} · {}", row.outstanding_text, row.rate_text)}</span></div>
+                    <input class="amount" inputmode="decimal" placeholder=t.monthly_payment
+                        prop:value=move || payments.with(|map| map.get(&id).cloned()).unwrap_or_default()
+                        on:input=move |ev| { let v = event_target_value(&ev); payments.update(|map| { map.insert(id, v); }) }/>
+                    {move || result().filter(|(text, _)| !text.is_empty()).map(|(text, tone)| view! {
+                        <p class=format!("small {}", tone_class(tone))>{text}</p>
+                    })}
+                </div>
+            }
+        }).collect_view()}
+        {move || compare.with(|view| view.totals.clone()).into_iter().map(|line| view! { <p><strong>{line}</strong></p> }).collect_view()}
+        <p class="muted small">{t.simulator_note}</p>
+        <div class="row actions"><button on:click=move |_| close(state)>{t.back}</button></div>
+    }
+}

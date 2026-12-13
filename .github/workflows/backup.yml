@@ -1,0 +1,64 @@
+name: Copia de la base
+
+# Cada domingo copia los datos de Supabase, cifrados, como artefacto de 90 días.
+# El repositorio es público: la copia solo se sube cifrada con BACKUP_PASSPHRASE.
+# Cómo restaurarla: docs/RESTAURAR.md.
+on:
+  schedule:
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: copia
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+    steps:
+      - name: Comprobar secretos
+        run: |
+          if [ -z "$DB_URL" ] || [ -z "$BACKUP_PASSPHRASE" ]; then
+            echo "::error::Faltan los secretos SUPABASE_DB_URL o BACKUP_PASSPHRASE"
+            exit 1
+          fi
+      # pg_dump debe tener la misma versión mayor que el servidor.
+      - name: Instalar pg_dump
+        run: |
+          command -v psql || { sudo apt-get update -qq; sudo apt-get install -y -qq postgresql-client; }
+          major=$(psql "$DB_URL" -tAc "select current_setting('server_version_num')::int / 10000")
+          echo "Servidor PostgreSQL $major"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq "postgresql-client-$major"
+          echo "/usr/lib/postgresql/$major/bin" >> "$GITHUB_PATH"
+      - name: Copiar y cifrar
+        run: |
+          set -euo pipefail
+          umask 077
+          name="caudal-$(date -u +%Y-%m-%d)"
+          mkdir "$name"
+          pg_dump --version > "$name/version.txt"
+          pg_dump "$DB_URL" --schema-only --schema=public > "$name/schema.sql"
+          pg_dump "$DB_URL" --data-only --table=auth.users --table=auth.identities > "$name/auth.sql"
+          pg_dump "$DB_URL" --data-only --schema=public --schema=private > "$name/data.sql"
+          tar -czf "$name.tar.gz" "$name"
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 \
+            --output "$name.tar.gz.gpg" "$name.tar.gz" <<< "$BACKUP_PASSPHRASE"
+          rm -rf "$name" "$name.tar.gz"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz.gpg
+          retention-days: 90
+          if-no-files-found: error

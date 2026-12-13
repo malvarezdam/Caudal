@@ -161,6 +161,7 @@ pub fn spawn(platform: Platform, ctx: egui::Context, lang: Lang, demo: bool) -> 
                     syncing: Cell::new(false),
                     sync_again: Cell::new(false),
                     failures: Cell::new(0),
+                    throttle: Cell::new(auth::SignInThrottle::default()),
                 });
                 worker.start(demo).await;
                 run(worker, command_rx).await;
@@ -197,6 +198,8 @@ struct Worker {
     syncing: Cell<bool>,
     sync_again: Cell<bool>,
     failures: Cell<u32>,
+    /// Inicios de sesión fallidos de este dispositivo.
+    throttle: Cell<auth::SignInThrottle>,
 }
 
 impl Worker {
@@ -394,12 +397,29 @@ impl Worker {
                 self.reload().await;
             }
             Command::SignIn { email, password } => {
-                self.emit(Event::Busy(true));
-                match self.client.sign_in(email.trim(), &password).await {
-                    Ok(_) => self.signed_in().await,
-                    Err(error) => self.error(auth_error(&error)),
+                if let Err(seconds) = self.throttle.get().check(now_millis()) {
+                    self.error(auth::lockout_message(seconds, lang));
+                } else {
+                    self.emit(Event::Busy(true));
+                    match self.client.sign_in(email.trim(), &password).await {
+                        Ok(_) => {
+                            self.throttle.set(auth::SignInThrottle::default());
+                            self.signed_in().await;
+                        }
+                        Err(error) if auth::is_wrong_credentials(&error) => {
+                            let now = now_millis();
+                            let mut throttle = self.throttle.get();
+                            throttle.record_failure(now);
+                            self.throttle.set(throttle);
+                            match throttle.check(now) {
+                                Err(seconds) => self.error(auth::lockout_message(seconds, lang)),
+                                Ok(()) => self.error(auth_error(&error)),
+                            }
+                        }
+                        Err(error) => self.error(auth_error(&error)),
+                    }
+                    self.emit(Event::Busy(false));
                 }
-                self.emit(Event::Busy(false));
             }
             Command::SignUp { email, password } => {
                 self.emit(Event::Busy(true));

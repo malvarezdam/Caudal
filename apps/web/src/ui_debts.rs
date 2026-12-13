@@ -4,12 +4,19 @@ use crate::state::{Dialog, Item, today};
 use crate::ui::{
     close, dialog_buttons, parse_uuid, state, tone_class, transaction_rows, uuid_options,
 };
-use caudal_app_state::debts::{ContactForm, DebtForm, PaymentForm, SharedExpenseForm, debts_view};
+use caudal_app_state::debts::{
+    ContactForm, DebtForm, PaymentForm, SPLIT_MODES, SharedExpenseForm, SplitMode, debts_view,
+};
+use caudal_app_state::format::format_date;
 use caudal_app_state::forms::FormError;
 use caudal_app_state::i18n::{DIRECTIONS, FORM_KINDS, FREQUENCIES};
 use caudal_app_state::model::{Frequency, RecurringMode, TransactionKind};
-use caudal_app_state::recurring::{RecurringForm, recurring_view, upcoming};
+use caudal_app_state::recurring::{
+    RecurringForm, month_calendar, recurring_view, shift_month, upcoming,
+};
+use caudal_app_state::views::Tone;
 use caudal_app_state::{Data, Lang, Table, texts};
+use chrono::NaiveDate;
 use leptos::prelude::*;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -43,6 +50,9 @@ pub fn Debts() -> impl IntoView {
             <button on:click=move |_| state.open_dialog(Dialog::Debt(DebtForm::new(&state.data.get_untracked(), today()))) >"+ " {t.new_debt}</button>
             <button on:click=move |_| state.open_dialog(Dialog::Shared(SharedExpenseForm::new(&state.data.get_untracked(), today())))>"+ " {t.shared_expense}</button>
             <button on:click=move |_| state.open_dialog(Dialog::Contact(ContactForm::default()))>"+ " {t.new_contact}</button>
+            <Show when=move || !debts_view(&state.data.get(), today(), lang).i_owe.is_empty()>
+                <button on:click=move |_| state.open_dialog(Dialog::Compare)>{t.compare_debts}</button>
+            </Show>
         </div>
         {move || {
             let data: Arc<Data> = state.data.get();
@@ -238,7 +248,73 @@ pub fn Recurring() -> impl IntoView {
                 </section>
             }
         }}
-        <UpcomingCard days=30 max_items=usize::MAX/>
+        <CalendarCard/>
+    }
+}
+
+/// Próximos 30 días en lista o el mes completo en cuadrícula.
+#[component]
+pub fn CalendarCard() -> impl IntoView {
+    let state = state();
+    let lang = state.lang.get_untracked();
+    let t = texts(lang);
+    // `None` muestra la lista; `Some`, el mes.
+    let month = RwSignal::new(None::<NaiveDate>);
+    let selected = RwSignal::new(today());
+    view! {
+        <div class="chips">
+            <button class="chip" class:active=move || month.get().is_none() on:click=move |_| month.set(None)>{t.list_view}</button>
+            <button class="chip" class:active=move || month.get().is_some() on:click=move |_| {
+                if month.get_untracked().is_none() {
+                    month.set(Some(shift_month(today(), 0)));
+                    selected.set(today());
+                }
+            }>{t.month_view}</button>
+        </div>
+        {move || match month.get() {
+            None => view! { <UpcomingCard days=30 max_items=usize::MAX/> }.into_any(),
+            Some(current) => {
+                let calendar = month_calendar(&state.data.get(), current, today(), lang);
+                let chosen = selected.get();
+                let day = calendar.weeks.iter().flatten().find(|day| day.date == chosen).cloned();
+                view! {
+                    <section class="card">
+                        <div class="row">
+                            <button class="small" title=t.previous_period on:click=move |_| month.set(Some(shift_month(current, -1)))>"‹"</button>
+                            <strong>{calendar.title.clone()}</strong>
+                            <button class="small" title=t.next_period on:click=move |_| month.set(Some(shift_month(current, 1)))>"›"</button>
+                        </div>
+                        <div class="month">
+                            {calendar.weekdays.into_iter().map(|name| view! { <span class="weekday">{name}</span> }).collect_view()}
+                            {calendar.weeks.into_iter().flatten().map(|cell| {
+                                let date = cell.date;
+                                let dot = cell.marker.map(|tone| if tone == Tone::Negative { "dot neg" } else { "dot" });
+                                view! {
+                                    <button class:out=!cell.in_month class:today=cell.today class:active=date == chosen
+                                        on:click=move |_| selected.set(date)>
+                                        {cell.day}{dot.map(|class| view! { <span class=class></span> })}
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                        {day.map(|day| {
+                            let empty = day.items.is_empty();
+                            view! {
+                                <p class="muted small day">{format_date(day.date, lang)}</p>
+                                {empty.then(|| view! { <p class="muted">{t.nothing_this_day}</p> })}
+                                {day.items.into_iter().map(|item| {
+                                    let detail_class = if item.detail == t.overdue { "small neg" } else { "small muted" };
+                                    view! {
+                                        <div class="line"><span>{item.title}" "<span class=detail_class>{item.detail}</span></span>
+                                            <span class=tone_class(item.tone)>{item.amount_text}</span></div>
+                                    }
+                                }).collect_view()}
+                            }
+                        })}
+                    </section>
+                }.into_any()
+            }
+        }}
     }
 }
 
@@ -311,6 +387,8 @@ pub fn DebtDialog() -> impl IntoView {
         .map(|c| (c.meta.id, c.name.clone()))
         .collect();
     let account_data = data.clone();
+    // Copiable, para usarlo dentro de los `Show` anidados.
+    let hint_data = StoredValue::new(data.clone());
     let data_for_save = data.clone();
     let save = move || {
         let Some(current) = form() else { return };
@@ -357,13 +435,24 @@ pub fn DebtDialog() -> impl IntoView {
         <label>{t.description}{text_input(|f| f.description.clone(), |f, v| f.description = v, "text")}</label>
         <label>{t.started_on}<input type="date" prop:value=move || form().map(|f| f.started_on.to_string()).unwrap_or_default()
             on:change=move |ev| if let Ok(date) = event_target_value(&ev).parse() { edit(&|f| f.started_on = date) }/></label>
-        {creating.then(|| view! {
-            <label>{t.installments_count}{text_input(|f| f.installments.clone(), |f, v| f.installments = v, "numeric")}</label>
+        <Show when=move || creating || form().is_some_and(|f| !f.closed)>
+            <label>{if creating { t.installments_count } else { t.replan_count }}
+                {text_input(|f| f.installments.clone(), |f, v| f.installments = v, "numeric")}</label>
             <Show when=move || form().is_some_and(|f| !f.installments.trim().is_empty())>
                 <label>{t.first_installment}<input type="date" prop:value=move || form().map(|f| f.first_installment.to_string()).unwrap_or_default()
                     on:change=move |ev| if let Ok(date) = event_target_value(&ev).parse() { edit(&|f| f.first_installment = date) }/></label>
+                {(!creating).then(|| {
+                    view! {
+                        <label>{t.pending_to_split}
+                            <input class="amount" inputmode="decimal"
+                                placeholder=move || form().and_then(|f| hint_data.with_value(|d| f.pending_hint(d, lang))).unwrap_or_default()
+                                prop:value=move || form().map(|f| f.pending).unwrap_or_default()
+                                on:input=move |ev| { let v = event_target_value(&ev); edit(&|f| f.pending = v.clone()) }/></label>
+                        <p class="muted small">{t.replan_note}</p>
+                    }
+                })}
             </Show>
-        })}
+        </Show>
         <Show when=move || form().is_some_and(|f| f.installments.trim().is_empty())>
             <label>{t.due_on}<input type="date" prop:value=move || form().and_then(|f| f.due_on).map(|d| d.to_string()).unwrap_or_default()
                 on:change=move |ev| { let value = event_target_value(&ev).parse().ok(); edit(&|f| f.due_on = value) }/></label>
@@ -463,8 +552,13 @@ pub fn SharedDialog() -> impl IntoView {
         })
     };
     let account_data = data.clone();
+    let share_data = data.clone();
+    let preview_data = data.clone();
     let categories = data.categories_for(TransactionKind::Expense);
     let contacts = data.contacts.clone();
+    // Solo cambia con el modo o los participantes: escribir un monto no
+    // redibuja los campos (y no les quita el foco).
+    let split_rows = Memo::new(move |_| form().map(|f| (f.mode, f.contacts)));
     let save = move || {
         let Some(current) = form() else { return };
         match current.validate(&data, lang) {
@@ -516,6 +610,28 @@ pub fn SharedDialog() -> impl IntoView {
         </div>
         <label class="check"><input type="checkbox" prop:checked=move || form().is_some_and(|f| f.include_me)
             on:change=move |ev| { let v = event_target_checked(&ev); edit(&|f| f.include_me = v) }/>{t.include_me}</label>
+        <div class="chips">
+            {SPLIT_MODES.into_iter().map(|mode| view! {
+                <button class="chip" class:active=move || form().is_some_and(|f| f.mode == mode)
+                    on:click=move |_| edit(&|f| f.mode = mode)>{mode.label(lang)}</button>
+            }).collect_view()}
+        </div>
+        {move || {
+            let (mode, ids) = split_rows.get().filter(|(mode, _)| *mode != SplitMode::Equal)?;
+            let hint = if mode == SplitMode::Percent { "%" } else { "0" };
+            Some(ids.into_iter().map(|id| {
+                let name = share_data.contact_name(Some(id)).unwrap_or_default().to_owned();
+                view! {
+                    <div class="line"><span>{name}</span>
+                        <input class="share" inputmode="decimal" placeholder=hint
+                            prop:value=move || form().and_then(|f| f.shares.get(&id).cloned()).unwrap_or_default()
+                            on:input=move |ev| { let v = event_target_value(&ev); edit(&|f| { f.shares.insert(id, v.clone()); }) }/></div>
+                }
+            }).collect_view())
+        }}
+        {move || form().map(|f| f.preview(&preview_data, lang)).unwrap_or_default().into_iter().map(|(name, amount)| view! {
+            <div class="line small"><span class="muted">{name}</span><span>{amount}</span></div>
+        }).collect_view()}
         {dialog_buttons(state, lang, save, None)}
     }
 }

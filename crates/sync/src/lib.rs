@@ -14,6 +14,6 @@ mod store;
 mod table;
 
 pub use record::{Record, RecordError, Row};
-pub use repository::{Repository, RepositoryError, SyncError, SyncReport, sync};
+pub use repository::{MAX_TEXT_CHARS, Repository, RepositoryError, SyncError, SyncReport, sync};
 pub use store::{LocalStore, OutboxEntry, Remote};
 pub use table::Table;

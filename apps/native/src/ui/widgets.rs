@@ -91,11 +91,11 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
     response
 }
 
-pub fn password_field(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
+pub fn password_field(ui: &mut Ui, value: &mut String, hint: &str, hidden: bool) -> Response {
     let response = ui.add(
         TextEdit::singleline(value)
             .hint_text(hint)
-            .password(true)
+            .password(hidden)
             .desired_width(f32::INFINITY),
     );
     keep_visible(&response);

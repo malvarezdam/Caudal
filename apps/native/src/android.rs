@@ -117,8 +117,19 @@ pub fn safe_area(_ctx: &eframe::egui::Context) -> Insets {
     Insets::default()
 }
 
+#[cfg(not(target_os = "android"))]
+pub fn set_context(_ctx: &eframe::egui::Context) {}
+
+#[cfg(not(target_os = "android"))]
+pub fn take_back_pressed() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn send_to_back() {}
+
 #[cfg(target_os = "android")]
-pub use imp::{APP, Bridge, safe_area};
+pub use imp::{APP, Bridge, safe_area, send_to_back, set_context, take_back_pressed};
 
 #[cfg(target_os = "android")]
 mod imp {
@@ -129,7 +140,7 @@ mod imp {
     use jni::sys::jboolean;
     use std::ffi::c_void;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::time::Duration;
     use winit::platform::android::activity::AndroidApp;
     use winit::platform::android::activity::input::{
@@ -171,6 +182,47 @@ mod imp {
                 "(Z)V",
                 &[JValue::Bool(jboolean::from(has_notices))],
             )
+            .is_err()
+        {
+            let _ = env.exception_clear();
+        }
+    }
+
+    /// "Atrás" pendiente; lo informa `MainActivity`.
+    static BACK_PRESSED: AtomicBool = AtomicBool::new(false);
+    static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
+
+    pub fn set_context(ctx: &egui::Context) {
+        let _ = CONTEXT.set(ctx.clone());
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_app_caudal_MainActivity_nativeBackPressed(
+        _env: *mut c_void,
+        _class: *mut c_void,
+    ) {
+        BACK_PRESSED.store(true, Ordering::Relaxed);
+        if let Some(ctx) = CONTEXT.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn take_back_pressed() -> bool {
+        BACK_PRESSED.swap(false, Ordering::Relaxed)
+    }
+
+    /// Deja la app en segundo plano, como "atrás" en la pantalla principal de Android.
+    pub fn send_to_back() {
+        let Some(app) = APP.get() else { return };
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) }) else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as jni::sys::jobject) };
+        if env
+            .call_method(&activity, "sendToBack", "()V", &[])
             .is_err()
         {
             let _ = env.exception_clear();

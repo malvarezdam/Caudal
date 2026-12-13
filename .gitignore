@@ -10,3 +10,4 @@
 !.env.example
 *.keystore
 *.jks
+**/keystore.properties

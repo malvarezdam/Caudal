@@ -125,6 +125,7 @@ pub enum Dialog {
         loaded: bool,
     },
     Simulate(caudal_app_state::model::Debt),
+    Compare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +144,7 @@ pub enum DialogKind {
     Goal,
     Contribution,
     Simulate,
+    Compare,
     Contact,
     Debt,
     Payment,
@@ -176,6 +178,7 @@ impl Dialog {
             Dialog::Goal(_) => DialogKind::Goal,
             Dialog::Contribution(_) => DialogKind::Contribution,
             Dialog::Simulate(_) => DialogKind::Simulate,
+            Dialog::Compare => DialogKind::Compare,
             Dialog::Asset(_) => DialogKind::Asset,
             Dialog::Trade(_) => DialogKind::Trade,
             Dialog::Alert(_) => DialogKind::Alert,
@@ -272,6 +275,7 @@ pub struct AppState {
     pub pending_attachments: RwSignal<std::collections::BTreeSet<Uuid>>,
     syncing: RwSignal<bool>,
     sync_again: RwSignal<bool>,
+    sign_in_throttle: RwSignal<auth::SignInThrottle>,
     core: StoredValue<Option<Rc<AppCore<IdbStore>>>, LocalStorage>,
     client: StoredValue<Rc<SupabaseClient>, LocalStorage>,
 }
@@ -364,6 +368,7 @@ impl AppState {
             pending_attachments: RwSignal::new(Default::default()),
             syncing: RwSignal::new(false),
             sync_again: RwSignal::new(false),
+            sign_in_throttle: RwSignal::new(auth::SignInThrottle::default()),
             core: StoredValue::new_local(None),
             client: StoredValue::new_local(Rc::new(auth::client())),
         };
@@ -626,10 +631,36 @@ impl AppState {
 
     pub fn sign_in(&self, email: String, password: String) {
         let state = *self;
+        let lang = state.lang.get_untracked();
+        if let Err(seconds) = state.sign_in_throttle.get_untracked().check(now_millis()) {
+            state
+                .auth_error
+                .set(Some(auth::lockout_message(seconds, lang)));
+            state.auth_info.set(None);
+            return;
+        }
         state.busy.set(true);
         leptos::task::spawn_local(async move {
             match state.client().sign_in(email.trim(), &password).await {
-                Ok(_) => state.signed_in().await,
+                Ok(_) => {
+                    state.sign_in_throttle.set(auth::SignInThrottle::default());
+                    state.signed_in().await;
+                }
+                Err(error) if auth::is_wrong_credentials(&error) => {
+                    let now = now_millis();
+                    let mut throttle = state.sign_in_throttle.get_untracked();
+                    throttle.record_failure(now);
+                    state.sign_in_throttle.set(throttle);
+                    match throttle.check(now) {
+                        Err(seconds) => {
+                            state
+                                .auth_error
+                                .set(Some(auth::lockout_message(seconds, lang)));
+                            state.auth_info.set(None);
+                        }
+                        Ok(()) => state.auth_failed(&error),
+                    }
+                }
                 Err(error) => state.auth_failed(&error),
             }
             state.busy.set(false);

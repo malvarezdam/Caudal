@@ -47,3 +47,15 @@ jobs:
         with:
           tool: cargo-ndk
       - run: cargo ndk -t arm64-v8a -P 26 build -p caudal-native --lib
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+

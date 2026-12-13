@@ -6,15 +6,16 @@ use crate::debts::summary;
 use crate::format::{amount_for_input, format_date, format_money};
 use crate::forms::{FormError, amount, currency, meta, optional_text, required_name};
 use crate::i18n::{Lang, texts};
-use crate::views::base_currency;
+use crate::views::{Tone, base_currency};
 use caudal_core::budgets::{budget_status, goal_status};
 use caudal_core::debts::simulate_payoff;
 use caudal_core::fx::FxTable;
 use caudal_core::ledger::account_balances;
-use caudal_core::model::{Budget, BudgetPeriod, Debt, Goal, GoalContribution};
-use caudal_core::money::Money;
+use caudal_core::model::{Budget, BudgetPeriod, Debt, DebtDirection, Goal, GoalContribution};
+use caudal_core::money::{Currency, Money};
 use chrono::{Datelike, Months, NaiveDate};
 use rust_decimal::Decimal;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -304,27 +305,174 @@ pub fn simulate(
     today: NaiveDate,
     lang: Lang,
 ) -> Result<String, FormError> {
-    let t = texts(lang);
     let payment = amount(payment, lang, false)?;
     let outstanding = summary(data, debt, today)
         .map(|state| state.outstanding)
         .unwrap_or(debt.principal);
+    Ok(payoff(outstanding, debt, payment, today, lang).text)
+}
+
+struct Payoff {
+    text: String,
+    finishes: bool,
+    interest: Decimal,
+    finish: Option<NaiveDate>,
+}
+
+fn payoff(
+    outstanding: Decimal,
+    debt: &Debt,
+    payment: Decimal,
+    today: NaiveDate,
+    lang: Lang,
+) -> Payoff {
+    let t = texts(lang);
     let plan = simulate_payoff(outstanding, debt.interest_rate.unwrap_or_default(), payment);
     if !plan.finishes {
-        return Ok(t.payoff_never.to_owned());
+        return Payoff {
+            text: t.payoff_never.to_owned(),
+            finishes: false,
+            interest: plan.total_interest,
+            finish: None,
+        };
     }
-    let finish = today
-        .checked_add_months(Months::new(plan.months))
-        .map(|date| format!("{}/{}", t.month_short(date.month()), date.year()))
-        .unwrap_or_default();
-    Ok(t.payoff_result(
+    let finish = today.checked_add_months(Months::new(plan.months));
+    let text = t.payoff_result(
         plan.months,
-        &finish,
+        &finish
+            .map(|date| month_year(date, lang))
+            .unwrap_or_default(),
         &crate::format::format_estimate(
             &Money::new(plan.total_interest, debt.currency.clone()),
             lang,
         ),
-    ))
+    );
+    Payoff {
+        text,
+        finishes: true,
+        interest: plan.total_interest,
+        finish,
+    }
+}
+
+fn month_year(date: NaiveDate, lang: Lang) -> String {
+    format!("{}/{}", texts(lang).month_short(date.month()), date.year())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PayoffRow {
+    pub debt_id: Uuid,
+    pub title: String,
+    pub outstanding_text: String,
+    pub rate_text: String,
+    /// Resultado con el pago escrito; vacío si aún no hay pago.
+    pub result_text: String,
+    pub tone: Tone,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PayoffComparison {
+    pub rows: Vec<PayoffRow>,
+    /// Una línea por moneda: pago mensual total, interés total y cuándo termina todo.
+    pub totals: Vec<String>,
+}
+
+/// Las deudas que debo, cada una con el pago mensual que escriba el usuario
+/// (`payments`, por id de deuda). Solo calcula sus escenarios: no ordena ni
+/// sugiere qué pagar primero.
+pub fn compare_payoffs(
+    data: &Data,
+    payments: &BTreeMap<Uuid, String>,
+    today: NaiveDate,
+    lang: Lang,
+) -> PayoffComparison {
+    let t = texts(lang);
+    let mut rows = Vec::new();
+    // Por moneda: pago total, interés total y última fecha (None si alguna no termina).
+    let mut totals: BTreeMap<Currency, (Decimal, Decimal, Option<NaiveDate>)> = BTreeMap::new();
+    for debt in data
+        .debts
+        .iter()
+        .filter(|debt| debt.direction == DebtDirection::IOwe)
+    {
+        let Ok(state) = summary(data, debt, today) else {
+            continue;
+        };
+        if state.settled || state.outstanding.is_zero() {
+            continue;
+        }
+        let title = data
+            .contact_name(debt.contact_id)
+            .map(str::to_owned)
+            .or_else(|| debt.description.clone())
+            .unwrap_or_else(|| t.direction(debt.direction).to_owned());
+        let rate_text = match debt.interest_rate {
+            Some(rate) if rate > Decimal::ZERO => format!("{} %", amount_for_input(rate, lang)),
+            _ => t.no_interest.to_owned(),
+        };
+        let typed = payments.get(&debt.meta.id).map_or("", String::as_str);
+        let (result_text, tone) = if typed.trim().is_empty() {
+            (String::new(), Tone::Neutral)
+        } else {
+            match amount(typed, lang, false) {
+                Ok(payment) if !payment.is_zero() => {
+                    let result = payoff(state.outstanding, debt, payment, today, lang);
+                    let entry = totals.entry(debt.currency.clone()).or_insert((
+                        Decimal::ZERO,
+                        Decimal::ZERO,
+                        Some(today),
+                    ));
+                    entry.0 += payment;
+                    entry.1 += result.interest;
+                    entry.2 = match (entry.2, result.finish) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                    let tone = if result.finishes {
+                        Tone::Neutral
+                    } else {
+                        Tone::Negative
+                    };
+                    (result.text, tone)
+                }
+                Ok(_) => (t.amount_required.to_owned(), Tone::Negative),
+                Err(error) => (error.message(t).to_owned(), Tone::Negative),
+            }
+        };
+        rows.push(PayoffRow {
+            debt_id: debt.meta.id,
+            title,
+            outstanding_text: format_money(
+                &Money::new(state.outstanding, debt.currency.clone()),
+                lang,
+            ),
+            rate_text,
+            result_text,
+            tone,
+        });
+    }
+    let totals = totals
+        .into_iter()
+        .map(|(currency, (payment, interest, finish))| {
+            // El pago lo escribe el usuario; el interés es una estimación. Si alguna
+            // deuda no termina, su interés no tiene fin: solo se muestra el pago.
+            let mut line = format!(
+                "{}: {}",
+                t.monthly_payment,
+                format_money(&Money::new(payment, currency.clone()), lang)
+            );
+            if let Some(finish) = finish {
+                line.push_str(&format!(
+                    " · {}: {} · {}",
+                    t.total_interest,
+                    crate::format::format_estimate(&Money::new(interest, currency.clone()), lang),
+                    month_year(finish, lang)
+                ));
+            }
+            line
+        })
+        .collect();
+    PayoffComparison { rows, totals }
 }
 
 #[cfg(test)]
@@ -433,5 +581,79 @@ mod tests {
             simulate(&data, &debt, "10", day("2026-11-09"), Lang::Es).unwrap(),
             texts(Lang::Es).payoff_never
         );
+    }
+
+    #[test]
+    fn comparar_deudas_con_pagos_del_usuario() {
+        let mut data = Data {
+            user_id: USER,
+            ..Data::default()
+        };
+        let mine = |description: &str, principal: &str, rate: &str| {
+            crate::debts::DebtForm {
+                direction: DebtDirection::IOwe,
+                description: description.into(),
+                principal: principal.into(),
+                currency: "USD".into(),
+                interest_rate: rate.into(),
+                ..crate::debts::DebtForm::new(&Data::default(), day("2026-11-09"))
+            }
+            .validate(&Data::default(), Lang::Es)
+            .unwrap()
+            .debt
+        };
+        let card = mine("Tarjeta", "1000", "24");
+        let loan = mine("Crédito", "600", "");
+        let owed = crate::debts::DebtForm {
+            principal: "50".into(),
+            ..crate::debts::DebtForm::new(&data, day("2026-11-09"))
+        }
+        .validate(&data, Lang::Es)
+        .unwrap()
+        .debt;
+        data.debts = vec![card.clone(), loan.clone(), owed];
+
+        let today = day("2026-11-09");
+        let empty = compare_payoffs(&data, &BTreeMap::new(), today, Lang::Es);
+        // Solo lo que debo, sin resultado mientras no haya pago.
+        let titles: Vec<_> = empty.rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, vec!["Tarjeta", "Crédito"]);
+        assert_eq!(empty.rows[0].rate_text, "24 %");
+        assert_eq!(empty.rows[1].rate_text, "Sin interés");
+        assert!(empty.rows.iter().all(|row| row.result_text.is_empty()));
+        assert!(empty.totals.is_empty());
+
+        let payments = BTreeMap::from([
+            (card.meta.id, "100".to_owned()),
+            (loan.meta.id, "200".to_owned()),
+        ]);
+        let view = compare_payoffs(&data, &payments, today, Lang::Es);
+        assert!(
+            view.rows[0]
+                .result_text
+                .starts_with("Terminas en 12 meses (nov/2027)")
+        );
+        assert!(
+            view.rows[1]
+                .result_text
+                .starts_with("Terminas en 3 meses (feb/2027)")
+        );
+        assert_eq!(view.totals.len(), 1);
+        assert_eq!(
+            view.totals[0],
+            "Pago mensual: 300,00 USD · Interés total: 127,04 USD · nov/2027"
+        );
+
+        // Un pago que no cubre el interés se marca y el total muestra solo el pago.
+        let payments = BTreeMap::from([(card.meta.id, "10".to_owned())]);
+        let view = compare_payoffs(&data, &payments, today, Lang::Es);
+        assert_eq!(view.rows[0].tone, Tone::Negative);
+        assert_eq!(view.rows[0].result_text, texts(Lang::Es).payoff_never);
+        assert_eq!(view.totals[0], "Pago mensual: 10,00 USD");
+
+        let payments = BTreeMap::from([(card.meta.id, "abc".to_owned())]);
+        let view = compare_payoffs(&data, &payments, today, Lang::Es);
+        assert_eq!(view.rows[0].tone, Tone::Negative);
+        assert!(view.totals.is_empty());
     }
 }

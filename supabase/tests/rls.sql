@@ -192,12 +192,43 @@ begin
   end;
   perform set_config('role', 'none', true);
 
-  -- El worker sí ve el símbolo de A una sola vez.
+  -- El worker ve el símbolo de A una sola vez. A es el dueño: sus acciones van a EODHD.
+  insert into private.eodhd_owner (user_id) values (a);
   insert into public.assets (id, user_id, updated_at, name, currency, provider, provider_symbol)
     values (gen_random_uuid(), b, '0001', 'Apple', 'USD', 'eodhd', 'AAPL.US'),
            (gen_random_uuid(), a, '0001', 'Apple', 'USD', 'eodhd', 'aapl.us');
   select count(*) into n from public.held_symbols() h where upper(h.symbol) = 'AAPL.US';
   if n <> 1 then raise exception 'FALLO: held_symbols repite símbolos (%)', n; end if;
+
+  -- Las acciones que solo tiene B no se piden a EODHD; sus criptos sí.
+  insert into public.assets (id, user_id, updated_at, name, currency, provider, provider_symbol)
+    values (gen_random_uuid(), b, '0001', 'Solo B', 'USD', 'eodhd', 'SOLOB.US'),
+           (gen_random_uuid(), b, '0001', 'Cripto B', 'USD', 'coingecko', 'solo-b');
+  select count(*) into n from public.held_symbols() h where upper(h.symbol) = 'SOLOB.US';
+  if n <> 0 then raise exception 'FALLO: el worker pide a EODHD acciones que no son del dueño'; end if;
+  select count(*) into n from public.held_symbols() h where h.symbol = 'solo-b';
+  if n <> 1 then raise exception 'FALLO: el worker no pide las criptos de otros usuarios'; end if;
+  delete from public.assets where provider_symbol in ('SOLOB.US', 'solo-b');
+
+  -- Solo el dueño lee los precios de EODHD; los de criptos los leen todos.
+  insert into public.asset_prices (provider, symbol, price_on, price, currency) values
+    ('eodhd', 'RLS.US', '2026-01-01', 1, 'USD'),
+    ('coingecko', 'rls-cripto', '2026-01-01', 1, 'USD');
+  perform set_config('request.jwt.claims', claims_a, true);
+  perform set_config('role', 'authenticated', true);
+  select count(*) into n from public.asset_prices where symbol in ('RLS.US', 'rls-cripto');
+  if n <> 2 then raise exception 'FALLO: el dueño ve % de 2 precios', n; end if;
+  perform set_config('request.jwt.claims', claims_b, true);
+  select count(*) into n from public.asset_prices where symbol = 'RLS.US';
+  if n <> 0 then raise exception 'FALLO: otro usuario ve precios de EODHD'; end if;
+  select count(*) into n from public.asset_prices where symbol = 'rls-cripto';
+  if n <> 1 then raise exception 'FALLO: otro usuario no ve precios de criptos'; end if;
+  begin
+    insert into private.eodhd_owner (user_id) values (b);
+    raise exception 'FALLO: un usuario se declara dueño de EODHD' using errcode = 'P0001';
+  exception when insufficient_privilege then null;
+  end;
+  perform set_config('role', 'none', true);
 
   -- Un comprobante no puede apuntar a la carpeta de otro usuario.
   begin
@@ -287,6 +318,41 @@ begin
   if n <> 1 then raise exception 'FALLO: delete_account de A borró las cuentas de B'; end if;
   select count(*) into n from public.assets where user_id = b;
   if n <> 1 then raise exception 'FALLO: delete_account de A borró los activos de B'; end if;
+end;
+$$;
+
+-- Límite de 4000 caracteres en los textos de usuario (0005_limits.sql).
+do $$
+declare
+  b constant uuid := '00000000-0000-4000-8000-00000000000b';
+  n bigint;
+begin
+  select count(*) into n
+  from information_schema.columns c
+  where c.table_schema = 'public'
+    and c.data_type = 'text'
+    and exists (
+      select 1 from information_schema.columns u
+      where u.table_schema = 'public' and u.table_name = c.table_name
+        and u.column_name = 'user_id'
+    )
+    and not exists (
+      select 1 from pg_constraint k
+      where k.conrelid = format('public.%I', c.table_name)::regclass
+        and k.conname = c.table_name || '_' || c.column_name || '_len'
+    );
+  if n <> 0 then raise exception 'FALLO: % columnas de texto sin límite de longitud', n; end if;
+
+  -- Cuenta caracteres, no bytes: "é" ocupa dos bytes. Cada cambio sube `updated_at`,
+  -- porque `sync_guard` descarta los que no lo hacen.
+  update public.accounts set note = repeat('é', 4000), updated_at = '9998' where user_id = b;
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'FALLO: no se aceptó un texto de 4000 caracteres'; end if;
+  begin
+    update public.accounts set note = repeat('é', 4001), updated_at = '9999' where user_id = b;
+    raise exception 'FALLO: se aceptó un texto de 4001 caracteres' using errcode = 'P0001';
+  exception when check_violation then null;
+  end;
 end;
 $$;
 

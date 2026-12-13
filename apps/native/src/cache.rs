@@ -6,7 +6,7 @@ use caudal_app_state::analysis::Period;
 use caudal_app_state::analysis::ReportsView;
 use caudal_app_state::debts::DebtsView;
 use caudal_app_state::planning::{BudgetView, GoalView};
-use caudal_app_state::recurring::{RecurringView, UpcomingDay};
+use caudal_app_state::recurring::{MonthCalendar, RecurringView, UpcomingDay};
 use caudal_app_state::views::{AccountView, DashboardView, TransactionFilter, TransactionView};
 use chrono::NaiveDate;
 
@@ -47,6 +47,7 @@ pub struct ViewCache {
     pub dashboard: Memo<Key, DashboardView>,
     pub pending: Memo<Key, Vec<TransactionView>>,
     pub upcoming: Memo<(Key, u64), Vec<UpcomingDay>>,
+    pub calendar: Memo<(Key, NaiveDate), MonthCalendar>,
     pub transactions: Memo<(Key, TransactionFilter, usize), (Vec<TransactionView>, usize)>,
     pub accounts: Memo<(Key, bool), Vec<AccountView>>,
     pub debts: Memo<Key, DebtsView>,

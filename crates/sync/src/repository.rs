@@ -9,6 +9,21 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+/// Largo máximo de cualquier texto de una fila, en caracteres. La base rechaza
+/// textos más largos (`0005_limits.sql`), y una fila rechazada detendría la
+/// sincronización, así que se recortan antes de guardar.
+pub const MAX_TEXT_CHARS: usize = 4000;
+
+fn clamp_texts(row: &mut Row) {
+    for value in row.values_mut() {
+        if let Value::String(text) = value
+            && let Some((end, _)) = text.char_indices().nth(MAX_TEXT_CHARS)
+        {
+            text.truncate(end);
+        }
+    }
+}
+
 const NODE_KEY: &str = "hlc_node";
 const LAST_KEY: &str = "hlc_last";
 
@@ -80,6 +95,7 @@ impl<S: LocalStore> Repository<S> {
         mut row: Row,
     ) -> Result<Record, RepositoryError<S::Error>> {
         let stamp = self.next_stamp().await?;
+        clamp_texts(&mut row);
         row.insert("user_id".into(), Value::String(self.user_id.to_string()));
         row.insert("updated_at".into(), Value::String(stamp.0));
         row.remove("server_seq");
@@ -107,6 +123,7 @@ impl<S: LocalStore> Repository<S> {
             node,
         }
         .encode();
+        clamp_texts(&mut row);
         row.insert("user_id".into(), Value::String(self.user_id.to_string()));
         row.insert("updated_at".into(), Value::String(stamp.0));
         row.remove("server_seq");

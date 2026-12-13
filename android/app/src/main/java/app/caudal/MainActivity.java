@@ -10,9 +10,11 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.view.KeyEvent;
 import android.view.View;
 
 import androidx.annotation.NonNull;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.work.ExistingPeriodicWorkPolicy;
@@ -51,12 +53,38 @@ public class MainActivity extends GameActivity {
 
     private static native void nativeFileSaved(boolean ok);
 
+    /** Botón o gesto "atrás"; Rust decide qué hacer. */
+    private static native void nativeBackPressed();
+
     private byte[] pendingSave;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                nativeBackPressed();
+            }
+        });
         handleTriggerIntent(getIntent());
+    }
+
+    /** La tecla "atrás" va al despachador, no a GameActivity: botón y gesto hacen lo mismo. */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                getOnBackPressedDispatcher().onBackPressed();
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    /** Lo llama Rust con "atrás" en la pantalla de inicio: deja la app en segundo plano. */
+    public void sendToBack() {
+        runOnUiThread(() -> moveTaskToBack(true));
     }
 
     @Override

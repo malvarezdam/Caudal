@@ -8,10 +8,14 @@ use super::widgets::{
 use crate::app::CaudalApp;
 use crate::platform::today;
 use crate::worker::{Command, Item};
-use caudal_app_state::debts::{ContactForm, DebtForm, PaymentForm, SharedExpenseForm, debts_view};
+use caudal_app_state::debts::{
+    ContactForm, DebtForm, PaymentForm, SPLIT_MODES, SharedExpenseForm, SplitMode, debts_view,
+};
 use caudal_app_state::i18n::{DIRECTIONS, FORM_KINDS, FREQUENCIES};
 use caudal_app_state::model::{Frequency, RecurringMode, TransactionKind};
-use caudal_app_state::recurring::{RecurringForm, recurring_view, upcoming};
+use caudal_app_state::recurring::{
+    RecurringForm, month_calendar, recurring_view, shift_month, upcoming,
+};
 use caudal_app_state::views::Tone;
 use caudal_app_state::{Data, Lang, Table, texts};
 use eframe::egui::{self, Align, Layout, RichText, Ui};
@@ -63,6 +67,11 @@ pub fn debts(app: &mut CaudalApp, ui: &mut Ui) {
             app.dialog = Some(Dialog::Contact {
                 form: Box::new(ContactForm::default()),
                 error: None,
+            });
+        }
+        if !view.i_owe.is_empty() && ui.button(t.compare_debts).clicked() {
+            app.dialog = Some(Dialog::Compare {
+                payments: Default::default(),
             });
         }
     });
@@ -307,7 +316,119 @@ pub fn recurring(app: &mut CaudalApp, ui: &mut Ui) {
         }
     });
     ui.add_space(8.0);
-    upcoming_card(app, ui, 30, usize::MAX);
+    calendar_card(app, ui);
+}
+
+/// Próximos 30 días en lista o el mes completo en cuadrícula.
+fn calendar_card(app: &mut CaudalApp, ui: &mut Ui) {
+    let t = texts(app.lang);
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(app.calendar_month.is_none(), t.list_view)
+            .clicked()
+        {
+            app.calendar_month = None;
+        }
+        if ui
+            .selectable_label(app.calendar_month.is_some(), t.month_view)
+            .clicked()
+            && app.calendar_month.is_none()
+        {
+            app.calendar_month = Some(shift_month(today(), 0));
+            app.calendar_day = Some(today());
+        }
+    });
+    match app.calendar_month {
+        None => upcoming_card(app, ui, 30, usize::MAX),
+        Some(month) => month_card(app, ui, month),
+    }
+}
+
+fn month_card(app: &mut CaudalApp, ui: &mut Ui, month: chrono::NaiveDate) {
+    let lang = app.lang;
+    let t = texts(lang);
+    let key = (app.key(), month);
+    let calendar = app
+        .cache
+        .calendar
+        .get(key, || month_calendar(&app.data, month, today(), lang));
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui.button("‹").on_hover_text(t.previous_period).clicked() {
+                app.calendar_month = Some(shift_month(month, -1));
+            }
+            ui.label(RichText::new(&calendar.title).strong());
+            if ui.button("›").on_hover_text(t.next_period).clicked() {
+                app.calendar_month = Some(shift_month(month, 1));
+            }
+        });
+        ui.add_space(4.0);
+        let gap = 4.0;
+        let cell = ((ui.available_width() - gap * 6.0) / 7.0).clamp(28.0, 120.0);
+        egui::Grid::new("month-grid")
+            .spacing([gap, gap])
+            .min_col_width(cell)
+            .max_col_width(cell)
+            .show(ui, |ui| {
+                for name in calendar.weekdays {
+                    ui.vertical_centered(|ui| ui.label(muted(ui, name).small()));
+                }
+                ui.end_row();
+                for week in &calendar.weeks {
+                    for day in week {
+                        let mut text = RichText::new(day.day.to_string());
+                        if day.today {
+                            text = text.strong().underline();
+                        }
+                        if !day.in_month {
+                            text = text.color(ui.visuals().weak_text_color());
+                        }
+                        let selected = app.calendar_day == Some(day.date);
+                        let response =
+                            ui.add_sized([cell, 36.0], egui::Button::new(text).selected(selected));
+                        if let Some(tone) = day.marker {
+                            let center = response.rect.center_bottom() - egui::vec2(0.0, 6.0);
+                            ui.painter()
+                                .circle_filled(center, 2.5, tone_color(ui, tone));
+                        }
+                        if response.clicked() {
+                            app.calendar_day = Some(day.date);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        let Some(selected) = app.calendar_day else {
+            return;
+        };
+        let Some(day) = calendar
+            .weeks
+            .iter()
+            .flatten()
+            .find(|day| day.date == selected)
+        else {
+            return;
+        };
+        ui.add_space(6.0);
+        ui.label(muted(ui, caudal_app_state::format::format_date(day.date, lang)).small());
+        if day.items.is_empty() {
+            ui.label(muted(ui, t.nothing_this_day));
+        }
+        for item in &day.items {
+            ui.horizontal(|ui| {
+                ui.label(&item.title);
+                let color = if item.detail == t.overdue {
+                    tone_color(ui, Tone::Negative)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                ui.label(RichText::new(item.detail).small().color(color));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&item.amount_text).color(tone_color(ui, item.tone)));
+                });
+            });
+        }
+    });
 }
 
 /// Movimientos generados que esperan confirmación.
@@ -479,12 +600,25 @@ pub fn debt_dialog(
     text_field(ui, &mut form.description, "");
     field_label(ui, t.started_on);
     date_field(ui, "debt-start", &mut form.started_on, lang, today());
-    if creating {
-        field_label(ui, t.installments_count);
+    if creating || !form.closed {
+        field_label(
+            ui,
+            if creating {
+                t.installments_count
+            } else {
+                t.replan_count
+            },
+        );
         amount_field(ui, &mut form.installments, "", false);
         if !form.installments.trim().is_empty() {
             field_label(ui, t.first_installment);
             date_field(ui, "debt-first", &mut form.first_installment, lang, today());
+            if !creating {
+                field_label(ui, t.pending_to_split);
+                let hint = form.pending_hint(data, lang).unwrap_or_default();
+                amount_field(ui, &mut form.pending, &hint, false);
+                ui.label(muted(ui, t.replan_note).small());
+            }
         }
     }
     if form.installments.trim().is_empty() {
@@ -620,6 +754,42 @@ pub fn shared_dialog(
         }
     });
     ui.checkbox(&mut form.include_me, t.include_me);
+    ui.horizontal_wrapped(|ui| {
+        for mode in SPLIT_MODES {
+            ui.selectable_value(&mut form.mode, mode, mode.label(lang));
+        }
+    });
+    if form.mode != SplitMode::Equal {
+        let hint = if form.mode == SplitMode::Percent {
+            "%"
+        } else {
+            "0"
+        };
+        for id in form.contacts.clone() {
+            let name = data.contact_name(Some(id)).unwrap_or_default().to_owned();
+            ui.horizontal(|ui| {
+                ui.label(name);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let value = form.shares.entry(id).or_default();
+                    ui.add_sized([120.0, 30.0], |ui: &mut Ui| {
+                        amount_field(ui, value, hint, false)
+                    });
+                });
+            });
+        }
+    }
+    let preview = form.preview(data, lang);
+    if !preview.is_empty() {
+        ui.add_space(4.0);
+        for (name, amount) in preview {
+            ui.horizontal(|ui| {
+                ui.label(muted(ui, name));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(amount);
+                });
+            });
+        }
+    }
     error_label(ui, error);
     let (save, cancel, _) = buttons(ui, lang, false);
     if cancel {

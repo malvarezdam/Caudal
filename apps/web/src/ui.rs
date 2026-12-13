@@ -76,6 +76,7 @@ fn Auth() -> impl IntoView {
     let password = RwSignal::new(String::new());
     let repeat = RwSignal::new(String::new());
     let code = RwSignal::new(String::new());
+    let show_password = RwSignal::new(false);
     let switch = move |next: AuthMode| {
         mode.set(next);
         password.set(String::new());
@@ -145,15 +146,19 @@ fn Auth() -> impl IntoView {
                 </Show>
                 <Show when=move || new_password() || matches!(mode.get(), AuthMode::SignIn | AuthMode::SignUp)>
                     <label>{move || if new_password() { t.new_password } else { t.password }}
-                        <input type="password" autocomplete=move || if mode.get() == AuthMode::SignIn && !new_password() { "current-password" } else { "new-password" }
+                        <input type=move || if show_password.get() { "text" } else { "password" } autocomplete=move || if mode.get() == AuthMode::SignIn && !new_password() { "current-password" } else { "new-password" }
                             prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
                     </label>
                 </Show>
                 <Show when=move || new_password() || mode.get() == AuthMode::SignUp>
                     <label>{t.password_repeat}
-                        <input type="password" autocomplete="new-password"
+                        <input type=move || if show_password.get() { "text" } else { "password" } autocomplete="new-password"
                             prop:value=move || repeat.get() on:input=move |ev| repeat.set(event_target_value(&ev))/>
                     </label>
+                </Show>
+                <Show when=move || new_password() || matches!(mode.get(), AuthMode::SignIn | AuthMode::SignUp)>
+                    <label class="check"><input type="checkbox" prop:checked=move || show_password.get()
+                        on:change=move |ev| show_password.set(event_target_checked(&ev))/>{t.show_password}</label>
                 </Show>
                 <Show when=move || !new_password() && mode.get() == AuthMode::RecoverCode>
                     <label>{t.code}
@@ -748,6 +753,7 @@ fn Settings() -> impl IntoView {
                 <summary>{t.terms_of_use}</summary>
                 <pre class="muted small" style="white-space: pre-wrap">{t.terms_of_use_doc}</pre>
             </details>
+            <p class="muted small">{format!("{} {}", t.version, caudal_app_state::APP_VERSION)}</p>
         </section>
         <crate::ui_data::DataCards/>
         <section class="card">
@@ -789,6 +795,7 @@ fn Dialogs() -> impl IntoView {
                         DialogKind::Goal => view! { <crate::ui_reports::GoalDialog/> }.into_any(),
                         DialogKind::Contribution => view! { <crate::ui_reports::ContributionDialog/> }.into_any(),
                         DialogKind::Simulate => view! { <crate::ui_reports::SimulateDialog/> }.into_any(),
+                        DialogKind::Compare => view! { <crate::ui_reports::CompareDialog/> }.into_any(),
                         DialogKind::Asset => view! { <crate::ui_invest::AssetDialog/> }.into_any(),
                         DialogKind::Trade => view! { <crate::ui_invest::TradeDialog/> }.into_any(),
                         DialogKind::Alert => view! { <crate::ui_invest::AlertDialog/> }.into_any(),

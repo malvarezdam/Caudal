@@ -1,27 +1,10 @@
-# Trabajo para delegar
+# Trabajo delegado (historial)
 
-Tareas listas para dar a un agente (Antigravity, Claude Code u otro). Cada una indica qué archivos puede tocar y cuándo está terminada. Las reglas generales están en `AGENTS.md`.
-
-## Cómo usarlo
-
-1. **Elegir una tarea** con estado "Libre" y dársela al agente. Por ejemplo, en Antigravity: *"Toma la tarea D1 de docs/DELEGAR.md"*.
-2. **Al empezar**, el agente cambia el estado a `En curso: <agente>`.
-3. **Al terminar**, la marca como `Hecha`, con una línea de resumen y cómo la verificó (`/verificar`).
-4. **Repartir sin choques:**
-   - Dos tareas en curso a la vez no pueden compartir archivos.
-   - Mientras no haya commits, todos los agentes editan el mismo árbol de trabajo. Por eso conviene que solo un agente trabaje a la vez, o que las tareas en paralelo no se toquen.
-5. **Revisar:** las tareas marcadas "Revisión" las revisa Claude Code antes de darlas por cerradas. Tocan seguridad o el motor de sincronización.
-
-## Reparto entre Claude Code y Antigravity
-
-Antigravity hace el trabajo pesado; Claude Code planifica y revisa.
-
-1. El usuario le pide a Claude Code una fase.
-2. Claude Code define el alcance y las decisiones, escribe las tareas en este archivo y entrega un prompt corto para pegar en Antigravity. El prompt usa el flujo `/fase`.
-3. Antigravity implementa, verifica y termina con un informe.
-4. El usuario le pasa ese informe a Claude Code, que revisa con `/verificar`, el diff y los criterios de cada tarea. Si falta algo, Claude Code entrega otro prompt con las correcciones en lugar de hacerlas él mismo.
-
-Estado actual: Fases 0 a 8 implementadas (ver `docs/FASE-*.md`). La siguiente es la Fase 9, endurecimiento y publicación.
+> **Archivo cerrado.** Desde la Fase 10 el plan, las tareas y los reportes viven en `.orquesta/`
+> (ver `.orquesta/PLAN.md`). Este archivo queda como registro de las tareas D1–D7 de la Fase 9,
+> hechas con el flujo anterior. No se agregan tareas nuevas aquí.
+>
+> Lo que solo puede hacer el usuario está ahora al final de `.orquesta/PLAN.md`.
 
 ## Tareas de la Fase 9
 

@@ -29,6 +29,7 @@ pub enum FormError {
     QuantityRequired,
     AssetRequired,
     CategoryRequired,
+    SplitMismatch,
 }
 
 impl FormError {
@@ -48,6 +49,7 @@ impl FormError {
             FormError::QuantityRequired => texts.quantity_required,
             FormError::AssetRequired => texts.asset_required,
             FormError::CategoryRequired => texts.category_required,
+            FormError::SplitMismatch => texts.split_mismatch,
         }
     }
 }

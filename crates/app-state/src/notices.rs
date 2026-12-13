@@ -5,7 +5,7 @@ use crate::format::format_date;
 use crate::i18n::{Lang, texts};
 use crate::views::Tone;
 use caudal_core::hlc::HlcParts;
-use caudal_core::model::{Hlc, SyncMeta};
+use caudal_core::model::{Hlc, SyncMeta, Transaction};
 use chrono::NaiveDate;
 use uuid::Uuid;
 
@@ -127,6 +127,35 @@ fn when(millis: u64, utc_offset_minutes: i32, lang: Lang) -> String {
         .unwrap_or_default()
 }
 
+/// Etiqueta de un cambio, sin formatear hasta saber que se muestra.
+enum PendingLabel<'a> {
+    Transaction(&'a Transaction),
+    Text(&'a str),
+}
+
+/// Un cambio candidato a aparecer en la actividad.
+struct Candidate<'a> {
+    id: Uuid,
+    changed: u64,
+    deleted: bool,
+    kind_label: &'static str,
+    label: PendingLabel<'a>,
+}
+
+fn candidate<'a>(
+    meta: &SyncMeta,
+    kind_label: &'static str,
+    label: PendingLabel<'a>,
+) -> Candidate<'a> {
+    Candidate {
+        id: meta.id,
+        changed: millis(&meta.updated_at),
+        deleted: meta.deleted_at.is_some(),
+        kind_label,
+        label,
+    }
+}
+
 /// Los últimos cambios del usuario, del más reciente al más antiguo. El id
 /// (UUID v7) dice cuándo se creó cada registro y `updated_at` cuándo cambió;
 /// lo generado solo (ocurrencias de periódicos) no aparece.
@@ -137,62 +166,58 @@ pub fn activity(
     lang: Lang,
 ) -> Vec<ActivityView> {
     let t = texts(lang);
-    let mut items: Vec<(SyncMeta, &'static str, String)> = Vec::new();
-    for tx in &data.transactions {
-        let view = crate::views::transaction_view(data, tx, lang);
-        items.push((
-            tx.meta.clone(),
-            t.transactions,
-            format!("{} · {}", view.title, view.amount_text),
-        ));
-    }
+    let mut items: Vec<Candidate> = Vec::with_capacity(data.transactions.len() + 256);
+    items.extend(
+        data.transactions
+            .iter()
+            .map(|tx| candidate(&tx.meta, t.transactions, PendingLabel::Transaction(tx))),
+    );
     items.extend(
         data.accounts
             .iter()
-            .map(|a| (a.meta.clone(), t.accounts, a.name.clone())),
+            .map(|a| candidate(&a.meta, t.accounts, PendingLabel::Text(&a.name))),
     );
     items.extend(
         data.categories
             .iter()
-            .map(|c| (c.meta.clone(), t.categories, c.name.clone())),
+            .map(|c| candidate(&c.meta, t.categories, PendingLabel::Text(&c.name))),
     );
     items.extend(data.debts.iter().map(|d| {
         let name = data
             .contact_name(d.contact_id)
-            .map(str::to_owned)
-            .or_else(|| d.description.clone())
-            .unwrap_or_else(|| t.direction(d.direction).to_owned());
-        (d.meta.clone(), t.debts, name)
+            .or(d.description.as_deref())
+            .unwrap_or(t.direction(d.direction));
+        candidate(&d.meta, t.debts, PendingLabel::Text(name))
     }));
     items.extend(
         data.goals
             .iter()
-            .map(|g| (g.meta.clone(), t.goals, g.name.clone())),
+            .map(|g| candidate(&g.meta, t.goals, PendingLabel::Text(&g.name))),
     );
     items.extend(
         data.assets
             .iter()
-            .map(|a| (a.meta.clone(), t.investments, a.name.clone())),
+            .map(|a| candidate(&a.meta, t.investments, PendingLabel::Text(&a.name))),
     );
     items.extend(data.rules.iter().map(|r| {
-        (
-            r.meta.clone(),
+        candidate(
+            &r.meta,
             t.recurring,
-            r.name.clone().unwrap_or_default(),
+            PendingLabel::Text(r.name.as_deref().unwrap_or("")),
         )
     }));
     items.extend(
         data.category_rules
             .iter()
-            .map(|r| (r.meta.clone(), t.rules_title, r.pattern.clone())),
+            .map(|r| candidate(&r.meta, t.rules_title, PendingLabel::Text(&r.pattern))),
     );
     items.extend(
         data.templates
             .iter()
-            .map(|r| (r.meta.clone(), t.templates_title, r.name.clone())),
+            .map(|r| candidate(&r.meta, t.templates_title, PendingLabel::Text(&r.name))),
     );
     for item in &data.trash {
-        let kind = match item.record.table {
+        let kind_label = match item.record.table {
             caudal_sync::Table::Transactions => t.transactions,
             caudal_sync::Table::Accounts => t.accounts,
             caudal_sync::Table::Categories => t.categories,
@@ -200,51 +225,53 @@ pub fn activity(
             caudal_sync::Table::Assets | caudal_sync::Table::Trades => t.investments,
             _ => t.trash,
         };
-        let meta = SyncMeta {
+        items.push(Candidate {
             id: item.record.id,
-            user_id: data.user_id,
-            updated_at: item.record.updated_at.clone(),
-            deleted_at: Some(item.record.updated_at.clone()),
-            server_seq: None,
-        };
-        items.push((meta, kind, item.label.clone()));
+            changed: millis(&item.record.updated_at),
+            deleted: true,
+            kind_label,
+            label: PendingLabel::Text(&item.label),
+        });
     }
 
-    let mut views: Vec<ActivityView> = items
+    items.retain(|item| item.changed != 0);
+    items.sort_by(|a, b| b.changed.cmp(&a.changed).then(a.id.cmp(&b.id)));
+    items.dedup_by_key(|item| item.id);
+    items.truncate(limit);
+    items
         .into_iter()
-        .filter_map(|(meta, kind_label, label)| {
-            let changed = millis(&meta.updated_at);
-            if changed == 0 {
-                return None;
-            }
-            let action = if meta.deleted_at.is_some() {
+        .map(|item| {
+            let action = if item.deleted {
                 Action::Deleted
-            } else if created_millis(meta.id)
-                .is_some_and(|created| changed.abs_diff(created) < 5_000)
+            } else if created_millis(item.id)
+                .is_some_and(|created| item.changed.abs_diff(created) < 5_000)
             {
                 Action::Created
             } else {
                 Action::Edited
             };
-            Some(ActivityView {
-                id: meta.id,
-                millis: changed,
-                when: when(changed, utc_offset_minutes, lang),
+            let label = match item.label {
+                PendingLabel::Transaction(tx) => {
+                    let view = crate::views::transaction_view(data, tx, lang);
+                    format!("{} · {}", view.title, view.amount_text)
+                }
+                PendingLabel::Text(text) => text.to_owned(),
+            };
+            ActivityView {
+                id: item.id,
+                millis: item.changed,
+                when: when(item.changed, utc_offset_minutes, lang),
                 action,
                 action_label: match action {
                     Action::Created => t.created,
                     Action::Edited => t.edited,
                     Action::Deleted => t.deleted,
                 },
-                kind_label,
+                kind_label: item.kind_label,
                 label,
-            })
+            }
         })
-        .collect();
-    views.sort_by(|a, b| b.millis.cmp(&a.millis).then(a.id.cmp(&b.id)));
-    views.dedup_by_key(|view| view.id);
-    views.truncate(limit);
-    views
+        .collect()
 }
 
 #[cfg(test)]
@@ -290,5 +317,34 @@ mod tests {
         assert_eq!(list[0].action, Action::Edited);
         assert_eq!(list[1].action, Action::Created);
         assert_eq!(list[1].kind_label, "Cuentas");
+    }
+
+    #[test]
+    fn limite_orden_y_etiqueta_de_movimientos() {
+        let mut data = Data::default();
+        let mut account = AccountForm {
+            name: "Banco".into(),
+            ..AccountForm::new(&data)
+        }
+        .validate(data.user_id, Lang::Es)
+        .unwrap();
+        account.meta.updated_at = stamp(1);
+        data.accounts.push(account);
+        let today = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+        for (i, offset) in [1_000u64, 3_000, 2_000].into_iter().enumerate() {
+            let mut form = TransactionForm::new(&data, today);
+            form.amount = format!("{}", 10 + i);
+            let mut tx = form.validate(&data, data.user_id, Lang::Es).unwrap();
+            let created = created_millis(tx.meta.id).unwrap();
+            tx.meta.updated_at = stamp(created + 3_600_000 + offset);
+            data.transactions.push(tx);
+        }
+
+        let list = activity(&data, 2, 0, Lang::Es);
+        assert_eq!(list.len(), 2, "respeta el límite");
+        assert_eq!(list[0].id, data.transactions[1].meta.id);
+        assert_eq!(list[1].id, data.transactions[2].meta.id);
+        assert!(list.iter().all(|item| item.label.contains(" · ")));
+        assert!(list.iter().all(|item| item.action == Action::Edited));
     }
 }

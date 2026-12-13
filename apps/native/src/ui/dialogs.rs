@@ -116,6 +116,10 @@ pub enum Dialog {
         payment: String,
         result: Option<String>,
     },
+    /// Pago mensual escrito para cada deuda, por id.
+    Compare {
+        payments: std::collections::BTreeMap<uuid::Uuid, String>,
+    },
 }
 
 pub(crate) enum Outcome {
@@ -226,6 +230,9 @@ pub fn show(app: &mut CaudalApp, ctx: &egui::Context) {
                     payment,
                     result,
                 } => super::reports::simulate_dialog(ui, &data, debt, payment, result, lang),
+                Dialog::Compare { payments } => {
+                    super::reports::compare_dialog(ui, &data, payments, lang)
+                }
             })
             .inner
     });

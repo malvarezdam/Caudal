@@ -4,8 +4,20 @@
     {
       "name": "web",
       "runtimeExecutable": "cmd",
-      "runtimeArgs": ["/c", "cd apps\\web&& set NO_COLOR=true&& trunk serve --port 8088"],
+      "runtimeArgs": [
+        "/c",
+        "cd apps\\web&& set NO_COLOR=true&& trunk serve --port 8088"
+      ],
       "port": 8088
+    },
+    {
+      "name": "web-local",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": [
+        "/c",
+        "cd apps\\web&& set NO_COLOR=true&& trunk serve --port 8089 --dist %LOCALAPPDATA%\\caudal-web-dist"
+      ],
+      "port": 8089
     }
   ]
 }

@@ -12,7 +12,7 @@
     <link data-trunk rel="copy-file" href="manifest.webmanifest" />
     <link data-trunk rel="copy-file" href="sw.js" />
     <link data-trunk rel="copy-file" href="icon.svg" />
-    <link data-trunk rel="rust" data-bin="caudal-web" />
+    <link data-trunk rel="rust" data-bin="caudal-web" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int" />
     <script>
       if ("serviceWorker" in navigator) {
         window.addEventListener("load", () => navigator.serviceWorker.register("sw.js"));

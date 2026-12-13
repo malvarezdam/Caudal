@@ -1,0 +1,10 @@
+# Configuración de gitleaks para el CI (trabajo `secrets` de ci.yml).
+title = "Caudal"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "La clave pública de Supabase puede ir en los clientes (AGENTS.md)."
+regexes = ['''sb_publishable_[A-Za-z0-9_\-]+''']
+paths = ['''(^|/)Cargo\.lock$''', '''(^|/)target/''', '''(^|/)apps/web/dist/''']

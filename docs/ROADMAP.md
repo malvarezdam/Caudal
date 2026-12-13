@@ -43,8 +43,15 @@ Conexión directa con bancos, ejecución de operaciones o pagos, recomendaciones
 | 7 | Actualización automática de precios | 6 |
 | 8 | Productividad y datos | 4, 5, 6 |
 | 9 | Endurecimiento y publicación | Todas |
+| 10 | Robustez y seguridad | 9 |
+| 11 | Acceso y navegación pulidos | 9 |
+| 12 | Empaquetado y publicación | 11 |
+| 13 | Copias del servidor y lanzamiento | 12 |
+| 14 | Mejoras después de la 1.0 (opcional) | 13 |
 
 Las fases 4, 5 y 6 pueden avanzar en cualquier orden.
+
+**Desde la Fase 10**, lo que quedaba de la Fase 9 se repartió en las fases 10 a 13, y los pendientes funcionales de fases anteriores, en la 14. El detalle de fases y tareas está en [.orquesta/PLAN.md](../.orquesta/PLAN.md); las secciones de abajo describen las fases 0 a 9 tal como se planearon.
 
 ---
 
@@ -202,8 +209,8 @@ Las fases 4, 5 y 6 pueden avanzar en cualquier orden.
 - Copias de seguridad del servidor y prueba de restauración.
 - Confirmación de correo, límites contra abuso y eliminación total de cuenta.
 - Política de privacidad, términos y aviso de que la app no asesora.
-- Confirmar que las licencias de datos permiten el uso público; contratar plan de pago si hace falta.
-- Instalador firmado de Windows, APK/AAB firmado, despliegue de la web y actualización de versiones.
+- Confirmar qué permiten las licencias gratuitas de datos. No se contratan planes de pago: Caudal cuesta cero (`docs/LANZAMIENTO.md`).
+- Instalador de Windows (sin certificado, por costo cero), APK/AAB firmado, despliegue de la web y actualización de versiones.
 
 **Entregables:** versión 1.0 publicada en las tres plataformas.
 

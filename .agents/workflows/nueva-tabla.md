@@ -8,6 +8,7 @@ Una tabla con datos de usuario toca siete lugares. Saltarse uno rompe la sincron
    - columnas `id uuid primary key`, `user_id ... references auth.users on delete cascade`, `updated_at text collate "C"`, `deleted_at text collate "C"`, `server_seq bigint not null default 0`;
    - RLS con políticas de select, insert y update por `user_id = (select auth.uid())`, sin delete;
    - trigger `sync_guard`, índice `(user_id, server_seq)` y los grants.
+   - por cada columna `text`, `constraint <tabla>_<columna>_len check (char_length(<columna>) <= 4000)`, como en `0005_limits.sql`.
 2. **Prueba de seguridad:** añadir la tabla a `user_tables` en `supabase/tests/rls.sql` e insertar una fila de prueba para el usuario A.
 3. **Modelo** en `crates/core/src/model.rs`, con `#[serde(flatten)] pub meta: SyncMeta`. Decimales con `rust_decimal`, nunca `f64`.
 4. **Tabla** en `crates/sync/src/table.rs`: variante en `Table`, en `Table::ALL` y en `as_str`. Si es una migración nueva, añadirla al `include_str!` de la prueba `coincide_con_la_migracion`.

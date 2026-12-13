@@ -149,6 +149,42 @@ pub fn split_installments(total: Decimal, count: u32, decimals: u32) -> Vec<Deci
     parts
 }
 
+/// Qué cambiar para rehacer el plan de cuotas sin tocar lo ya pagado.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Replan {
+    /// Cuota pagada solo en parte: queda reducida a lo pagado (id y monto nuevo).
+    pub shrink: Option<(Uuid, Decimal)>,
+    /// Cuotas sin ningún pago: se borran.
+    pub remove: Vec<Uuid>,
+    /// Lo pagado de una deuda que aún no tenía cuotas: se guarda como una cuota
+    /// ya saldada, para que los pagos no cubran también las cuotas nuevas.
+    pub paid_without_plan: Decimal,
+}
+
+/// Prepara el cambio de plan a partir del estado de la deuda. Las cuotas
+/// pagadas por completo no se tocan. Tras aplicarlo, la suma de las cuotas que
+/// quedan es exactamente lo pagado, así que las cuotas nuevas suman lo pendiente.
+pub fn replan(summary: &DebtSummary) -> Replan {
+    if summary.installments.is_empty() {
+        return Replan {
+            paid_without_plan: summary.paid,
+            ..Replan::default()
+        };
+    }
+    let mut plan = Replan::default();
+    for item in &summary.installments {
+        if item.paid >= item.amount {
+            continue;
+        }
+        if item.paid.is_zero() {
+            plan.remove.push(item.id);
+        } else {
+            plan.shrink = Some((item.id, item.paid));
+        }
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +246,42 @@ mod tests {
 
         let later = summarize_debt(&loan, &[], &[payment(10, "30000")], day("2026-02-02")).unwrap();
         assert!(later.overdue);
+    }
+
+    #[test]
+    fn rehacer_plan_conserva_lo_pagado() {
+        let plan = [
+            installment(20, "2026-02-01", "40000"),
+            installment(21, "2026-03-01", "40000"),
+            installment(22, "2026-04-01", "40000"),
+        ];
+        let summary = summarize_debt(
+            &debt("120000"),
+            &plan,
+            &[payment(10, "50000")],
+            day("2026-03-15"),
+        )
+        .unwrap();
+        let change = replan(&summary);
+        assert_eq!(
+            change,
+            Replan {
+                shrink: Some((id(21), dec("10000"))),
+                remove: vec![id(22)],
+                paid_without_plan: Decimal::ZERO,
+            }
+        );
+
+        // Sin cuotas, lo pagado se conserva aparte.
+        let summary = summarize_debt(
+            &debt("100000"),
+            &[],
+            &[payment(10, "30000")],
+            day("2026-03-15"),
+        )
+        .unwrap();
+        assert_eq!(replan(&summary).paid_without_plan, dec("30000"));
+        assert!(replan(&summary).remove.is_empty());
     }
 
     #[test]

@@ -616,6 +616,13 @@ pub fn settings(app: &mut CaudalApp, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.label(muted(ui, texts.terms_of_use_doc).small());
             });
+        ui.label(
+            muted(
+                ui,
+                format!("{} {}", texts.version, caudal_app_state::APP_VERSION),
+            )
+            .small(),
+        );
     });
     ui.add_space(8.0);
 

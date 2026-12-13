@@ -513,3 +513,42 @@ pub fn simulate_dialog(
     }
     Outcome::Keep
 }
+
+/// Todas las deudas que debo, cada una con el pago mensual que escriba el usuario.
+pub fn compare_dialog(
+    ui: &mut Ui,
+    data: &Data,
+    payments: &mut std::collections::BTreeMap<uuid::Uuid, String>,
+    lang: Lang,
+) -> Outcome {
+    let t = texts(lang);
+    title(ui, t.compare_debts);
+    ui.label(muted(ui, t.compare_debts_hint).small());
+    let view = caudal_app_state::planning::compare_payoffs(data, payments, today(), lang);
+    for row in &view.rows {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&row.title).strong());
+            ui.label(muted(ui, format!("{} · {}", row.outstanding_text, row.rate_text)).small());
+        });
+        let value = payments.entry(row.debt_id).or_default();
+        amount_field(ui, value, t.monthly_payment, false);
+        if !row.result_text.is_empty() {
+            let color = super::widgets::tone_color(ui, row.tone);
+            ui.label(RichText::new(&row.result_text).small().color(color));
+        }
+    }
+    if !view.totals.is_empty() {
+        ui.add_space(8.0);
+        ui.separator();
+        for line in &view.totals {
+            ui.label(RichText::new(line).strong());
+        }
+    }
+    ui.label(muted(ui, t.simulator_note).small());
+    ui.add_space(8.0);
+    if ui.button(t.back).clicked() {
+        return Outcome::Close;
+    }
+    Outcome::Keep
+}

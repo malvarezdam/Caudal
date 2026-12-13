@@ -13,7 +13,8 @@ Idioma del proyecto: documentación y comunicación en español; identificadores
 | Interfaz Windows y Android | `egui` / `eframe` |
 | Interfaz web | `leptos` (WASM, CSR, instalable como PWA) |
 | Backend | Supabase: Postgres, Auth, Storage y RLS |
-| Usuarios | Registro abierto: cualquiera puede crear una cuenta |
+| Costo | Cero para el dueño y para los usuarios: solo planes gratuitos (Supabase, GitHub público, fuentes de precios, correo). Nada que exija pagar: ni planes comerciales, ni certificados, ni tiendas |
+| Usuarios | Registro abierto y gratuito: cualquiera puede crear una cuenta |
 | Offline | Local primero en las tres plataformas; sube al detectar internet |
 | Conflictos | Gana el último cambio, por registro |
 | Moneda | Ajustable por usuario; cada cuenta y activo tiene la suya |
@@ -31,6 +32,7 @@ El usuario decide cómo registra su dinero. Toda funcionalidad nueva debe respet
 - Siempre se puede poner un precio manual a un activo y ajustar un saldo a mano.
 - El usuario puede exportar todos sus datos y eliminar su cuenta.
 - La app registra y muestra. **No da recomendaciones de inversión** ni ejecuta operaciones o pagos.
+- La app es gratuita y debe seguir costando cero. Toda dependencia o servicio nuevo debe tener un plan gratuito suficiente.
 
 ## Arquitectura
 
@@ -81,6 +83,7 @@ Dependencias: las UI solo hablan con `app-state`. `core` no depende de ningún o
   - La copia completa (`AppCore::export_backup` y `restore_backup`) incluye todas las tablas de `Table::ALL`. Una tabla nueva debe sumarse a `normalize_row` en `crates/app-state/src/backup.rs`.
   - Los comprobantes se guardan con `AppCore::add_attachment`: los datos van a `attachments` y el archivo, a la cola local hasta subir a `receipts/{user_id}/{id}`.
   - El PIN y el modo privado son del dispositivo. Nunca se sincronizan ni se guarda el PIN en claro.
+- Todo texto de una fila se limita a 4000 caracteres: `Repository` lo recorta (`MAX_TEXT_CHARS`) y la base lo exige (`<tabla>_<columna>_len`, desde `0005_limits.sql`). Una tabla nueva añade esas restricciones en su migración.
 - `serde_json` usa `arbitrary_precision`: PostgREST envía `numeric` como número y `normalize_numbers` lo pasa a texto. Las columnas enteras nuevas deben añadirse a `INTEGER_COLUMNS` en `crates/supabase/src/remote.rs`.
 
 **Interfaz**
@@ -100,6 +103,7 @@ Dependencias: las UI solo hablan con `app-state`. `core` no depende de ningún o
 - Los clientes nunca llaman a proveedores de mercado; solo leen las tablas `asset_prices` y `fx_rates`.
 - El worker corre 1 o 2 veces al día y, en cada ejecución, consulta una sola vez cada símbolo en poder de algún usuario, aunque lo tengan muchos.
 - Se guarda un precio por activo y día: la segunda ejecución sobrescribe el valor del día. La cartera se valora con cantidad × último precio.
+- Los precios de EODHD son solo para el dueño (`private.eodhd_owner`, migración 0006): el worker solo pide sus acciones y la RLS de `asset_prices` oculta las de EODHD a los demás. Criptos y divisas son para todos.
 - Toda fuente implementa el trait `PriceProvider`. Si una falla, se conserva el último precio y la UI muestra su fecha.
 - El worker (`apps/price-worker`) lee los símbolos con `held_symbols()` y escribe con upsert por día. Corre en `.github/workflows/prices.yml` con los secretos `SUPABASE_SECRET_KEY`, `EODHD_API_KEY` y `COINGECKO_API_KEY`.
 - Las criptos se guardan en USD y la moneda de una acción la define su bolsa (`exchange_currency`). La app convierte con el tipo de cambio de la fecha del precio.
@@ -150,6 +154,12 @@ cargo ndk -t x86_64 -t arm64-v8a -P 26 -o android/app/src/main/jniLibs build -p 
 .\gradlew.bat assembleDebug
 ```
 
+Gradle compila en `%LOCALAPPDATA%\caudal-android-build` (fuera de Google Drive, que bloquea `build/`); el APK queda en `app\outputs\apk\debug`. Por lo mismo, la web se revisa con la configuración `web-local` de `.claude/launch.json`, que deja `dist` en `%LOCALAPPDATA%`.
+
+Publicación: la versión se cambia solo en `Cargo.toml` raíz; una etiqueta `vX.Y.Z` crea el Release (instalador de Windows, APK y AAB, con `.github/workflows/release.yml`) y publica la web en GitHub Pages (`web.yml`). Pasos y secretos en [docs/PUBLICAR.md](docs/PUBLICAR.md).
+
+Copias del servidor: `backup.yml` guarda cada domingo un `pg_dump` cifrado con gpg como artefacto (secretos `SUPABASE_DB_URL` y `BACKUP_PASSPHRASE`); cómo restaurarlo, en [docs/RESTAURAR.md](docs/RESTAURAR.md). Antes de abrir el registro: [docs/LANZAMIENTO.md](docs/LANZAMIENTO.md).
+
 Worker de precios contra las fuentes reales, sin Supabase (EODHD usa la clave `demo` si no hay otra):
 
 ```bash
@@ -173,8 +183,8 @@ Windows 11. Rust 1.97 con targets `wasm32-unknown-unknown`, `x86_64-pc-windows-m
 Detalle y evidencia en [docs/FASE-0.md](docs/FASE-0.md).
 
 - **egui en Android:** winit 0.30 ignora el texto del teclado táctil; se resuelve con un puente propio sobre GameActivity (`apps/native/src/android.rs`). Las zonas del sistema (barras y teclado) las envía `MainActivity.java` por JNI. Probado en emulador; faltan pruebas en teléfono real. Plan B: Leptos instalado como PWA.
-- **Licencia de datos de mercado:** los planes personales de EODHD y el gratuito de Twelve Data no permiten mostrar datos a terceros. Hace falta un plan comercial antes de abrir el registro público.
-- **Límites gratuitos:** la cuota de la API y de Supabase condiciona cuántos usuarios y símbolos se soportan.
+- **Licencia de datos de mercado:** el plan gratuito de EODHD es de uso personal y no permite mostrar sus precios a otras personas. No se contratará un plan comercial (decisión de costo cero). Mientras no haya una fuente gratuita que lo permita, los precios de acciones y ETF de EODHD son para el dueño; los demás usuarios pueden usar precio manual. Criptos (CoinGecko) y divisas (Frankfurter) no tienen esa limitación con su uso actual.
+- **Límites gratuitos:** el plan gratuito de EODHD da unas 20 consultas al día, así que con dos ejecuciones diarias caben unos 10 símbolos de acciones y ETF; Supabase gratuito da 500 MB de base, 1 GB de Storage y pausa el proyecto tras 7 días sin actividad.
 
 ## Forma de trabajo
 
@@ -184,7 +194,7 @@ Estas reglas valen para cualquier agente que trabaje en el repositorio.
 - Hablar y documentar en español; el código, en inglés.
 - Antes de algo grande (una fase o un cambio de alcance), explicar qué quedará y qué decisiones hay, con una recomendación concreta. Las decisiones técnicas el usuario las delega.
 - Sin commits por fase ni por tarea: el usuario hará un solo commit al final. No hacer `git commit`, `push`, `reset`, `checkout` de archivos ni `stash` sin que lo pida.
-- Supabase se configura pegando SQL en el SQL Editor. No usar la CLI de Supabase ni archivos `.env`.
+- Supabase se configura pegando SQL en el SQL Editor, o desde Claude Code con el conector de Supabase cuando el usuario aprueba ese cambio. No usar la CLI de Supabase ni archivos `.env`.
 - Nunca pedir, guardar ni usar contraseñas, la clave secreta de Supabase ni claves de APIs de precios. Esas claves viven solo en los secretos de GitHub. La clave pública sí está en el código.
 - En el proyecto Supabase actual, que es de desarrollo y no tiene usuarios reales, solo las pruebas de `crates/app-state/tests/e2e.rs` pueden crear cuentas `caudal-prueba-…`, y las borran al terminar. Nunca usar cuentas ni correos reales del usuario. Cuando exista un proyecto de producción, no se prueba en él.
 
@@ -207,6 +217,12 @@ Estas reglas valen para cualquier agente que trabaje en el repositorio.
 - Al cerrar una tarea grande, actualizar `docs/FASE-*.md` y, si cambia una regla, este archivo.
 
 **Trabajo repartido entre agentes**
-- Las tareas para delegar están en `docs/DELEGAR.md`, cada una con sus archivos y su criterio de terminado.
-- Dos agentes no deben editar los mismos archivos a la vez. Antes de empezar, anotar en `docs/DELEGAR.md` qué tarea se toma (`En curso: <agente>`), y al terminar marcarla como hecha con un resumen de una línea.
-- Si una tarea exige cambiar algo fuera de su lista de archivos, detenerse y avisar al usuario en vez de seguir.
+- Desde la Fase 10 el trabajo se organiza en `.orquesta/`: Claude Code planifica y revisa; Antigravity ejecuta tareas cortas (~30 min).
+  - `.orquesta/PLAN.md`: fases y tareas con su estado.
+  - `.orquesta/tareas/FNN-TMM.md`: una instrucción autocontenida por tarea.
+  - `.orquesta/reportes/FNN-TMM.md`: el reporte de Antigravity al terminar.
+  - `.orquesta/MEMORIA.md`: estado del proyecto; solo lo edita Claude Code.
+- **Antigravity, al ejecutar una tarea de `.orquesta/tareas/`, sigue `.orquesta/REGLAS_ANTIGRAVITY.md` y el archivo de la tarea, que mandan sobre la sección "Al programar" y "Antes de dar algo por terminado" de este archivo.** No lee otros documentos ni corre `/verificar` completo: lo hace Claude Code al revisar.
+- Las tareas se hacen en orden, una por conversación. Si una tarea exige tocar algo fuera de su lista de archivos, detenerse y reportarlo.
+- Todo archivo o carpeta nuevo tiene un nombre de 25 caracteres como máximo, contando la extensión.
+- `docs/DELEGAR.md` queda como historial de las tareas D1–D7 de la Fase 9.

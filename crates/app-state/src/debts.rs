@@ -8,7 +8,7 @@ use crate::format::{amount_for_input, currency_decimals, format_date, format_mon
 use crate::forms::{FormError, amount, currency, meta, optional_amount, optional_text};
 use crate::i18n::{Lang, texts};
 use crate::views::Tone;
-use caudal_core::debts::{DebtSummary, split_installments, summarize_debt};
+use caudal_core::debts::{DebtSummary, replan, split_installments, summarize_debt};
 use caudal_core::model::{
     Contact, Debt, DebtDirection, DebtInstallment, DebtPayment, Transaction, TransactionKind,
     TransactionStatus,
@@ -94,8 +94,12 @@ pub struct DebtForm {
     pub interest_rate: String,
     pub started_on: NaiveDate,
     pub due_on: Option<NaiveDate>,
+    /// Al crear: cuántas cuotas. Al editar, si no está vacío, rehace el plan:
+    /// conserva lo pagado y reparte lo pendiente en esta cantidad de cuotas.
     pub installments: String,
     pub first_installment: NaiveDate,
+    /// Solo al rehacer el plan: monto a repartir. Vacío usa lo pendiente.
+    pub pending: String,
     /// Solo al crear: cuenta de la que sale o a la que entra el dinero.
     pub account_id: Option<Uuid>,
     pub description: String,
@@ -108,7 +112,10 @@ pub struct DebtForm {
 pub struct DebtDraft {
     pub contact: Option<Contact>,
     pub debt: Debt,
+    /// Cuotas nuevas o modificadas.
     pub installments: Vec<DebtInstallment>,
+    /// Cuotas que se borran al rehacer el plan.
+    pub removed_installments: Vec<Uuid>,
     pub movement: Option<Transaction>,
 }
 
@@ -125,6 +132,7 @@ impl DebtForm {
             due_on: None,
             installments: String::new(),
             first_installment: today.checked_add_months(Months::new(1)).unwrap_or(today),
+            pending: String::new(),
             account_id: None,
             description: String::new(),
             closed: false,
@@ -146,12 +154,21 @@ impl DebtForm {
             started_on: debt.started_on.unwrap_or(today),
             due_on: debt.due_on,
             installments: String::new(),
-            first_installment: today,
+            first_installment: today.checked_add_months(Months::new(1)).unwrap_or(today),
+            pending: String::new(),
             account_id: None,
             description: debt.description.clone().unwrap_or_default(),
             closed: debt.closed,
             original: Some(debt.clone()),
         }
+    }
+
+    /// Lo pendiente que se repartiría al rehacer el plan, para mostrarlo como
+    /// sugerencia. Se calcula a la fecha de la primera cuota nueva.
+    pub fn pending_hint(&self, data: &Data, lang: Lang) -> Option<String> {
+        let original = self.original.as_ref()?;
+        let state = summary(data, original, self.first_installment).ok()?;
+        Some(amount_for_input(state.outstanding, lang))
     }
 
     pub fn validate(&self, data: &Data, lang: Lang) -> Result<DebtDraft, FormError> {
@@ -198,10 +215,8 @@ impl DebtForm {
                 .filter(|n| (1..=360).contains(n))
                 .ok_or(FormError::AmountInvalid)?,
         };
-        let installments = if self.original.is_some() || count == 0 {
-            Vec::new()
-        } else {
-            split_installments(principal, count, currency_decimals(&currency))
+        let new_installments = |total: Decimal| -> Vec<DebtInstallment> {
+            split_installments(total, count, currency_decimals(&currency))
                 .into_iter()
                 .enumerate()
                 .map(|(index, part)| DebtInstallment {
@@ -215,6 +230,68 @@ impl DebtForm {
                     note: None,
                 })
                 .collect()
+        };
+        let mut removed_installments = Vec::new();
+        let installments = match (&self.original, count) {
+            (_, 0) => Vec::new(),
+            (None, _) => new_installments(principal),
+            (Some(original), _) => {
+                let state = summary(data, original, self.first_installment)
+                    .map_err(|_| FormError::AmountInvalid)?;
+                let pending = if self.pending.trim().is_empty() {
+                    state.outstanding
+                } else {
+                    amount(&self.pending, lang, false)?
+                };
+                if pending.is_zero() {
+                    return Err(FormError::AmountRequired);
+                }
+                let change = replan(&state);
+                // Los pagos cubren las cuotas por fecha: lo que se conserva debe
+                // vencer antes de la primera cuota nueva, o los pagos ya hechos
+                // pasarían a cubrir las nuevas.
+                let limit = self
+                    .first_installment
+                    .pred_opt()
+                    .unwrap_or(self.first_installment);
+                let mut kept = Vec::new();
+                for status in &state.installments {
+                    if change.remove.contains(&status.id) {
+                        continue;
+                    }
+                    let Some(item) = data
+                        .installments
+                        .iter()
+                        .find(|item| item.meta.id == status.id)
+                    else {
+                        continue;
+                    };
+                    let amount = match change.shrink {
+                        Some((id, paid)) if id == status.id => paid,
+                        _ => item.amount,
+                    };
+                    let due_on = item.due_on.min(limit);
+                    if amount != item.amount || due_on != item.due_on {
+                        kept.push(DebtInstallment {
+                            amount,
+                            due_on,
+                            ..item.clone()
+                        });
+                    }
+                }
+                if !change.paid_without_plan.is_zero() {
+                    kept.push(DebtInstallment {
+                        meta: meta(None, user_id),
+                        debt_id: debt.meta.id,
+                        due_on: original.started_on.unwrap_or(limit).min(limit),
+                        amount: change.paid_without_plan,
+                        note: None,
+                    });
+                }
+                removed_installments = change.remove;
+                kept.extend(new_installments(pending));
+                kept
+            }
         };
 
         let who = contact
@@ -245,6 +322,7 @@ impl DebtForm {
             contact,
             debt,
             installments,
+            removed_installments,
             movement,
         })
     }
@@ -323,7 +401,31 @@ impl PaymentForm {
     }
 }
 
-/// Gasto pagado por mí y repartido en partes iguales.
+/// Cómo se reparte un gasto compartido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SplitMode {
+    #[default]
+    Equal,
+    /// Cada contacto pone un monto; mi parte es lo que sobra.
+    Amounts,
+    /// Cada contacto pone un porcentaje del total; mi parte es lo que sobra.
+    Percent,
+}
+
+pub const SPLIT_MODES: [SplitMode; 3] = [SplitMode::Equal, SplitMode::Amounts, SplitMode::Percent];
+
+impl SplitMode {
+    pub fn label(self, lang: Lang) -> &'static str {
+        let t = texts(lang);
+        match self {
+            SplitMode::Equal => t.split_equal,
+            SplitMode::Amounts => t.split_amounts,
+            SplitMode::Percent => t.split_percent,
+        }
+    }
+}
+
+/// Gasto pagado por mí y repartido entre contactos, en partes iguales o no.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedExpenseForm {
     pub amount: String,
@@ -334,6 +436,9 @@ pub struct SharedExpenseForm {
     pub description: String,
     pub contacts: Vec<Uuid>,
     pub include_me: bool,
+    pub mode: SplitMode,
+    /// Monto o porcentaje de cada contacto, según `mode`. Se ignora en partes iguales.
+    pub shares: BTreeMap<Uuid, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -357,7 +462,113 @@ impl SharedExpenseForm {
             description: String::new(),
             contacts: Vec::new(),
             include_me: true,
+            mode: SplitMode::Equal,
+            shares: BTreeMap::new(),
         }
+    }
+
+    /// Parte de cada contacto (en el orden de `contacts`) y la mía. Sin incluirme,
+    /// las partes de los contactos suman exactamente el total.
+    fn split(
+        &self,
+        total: Decimal,
+        decimals: u32,
+        lang: Lang,
+    ) -> Result<(Vec<Decimal>, Decimal), FormError> {
+        let count = self.contacts.len();
+        if count == 0 {
+            return Err(FormError::NameRequired);
+        }
+        let down = |value: Decimal| {
+            value.round_dp_with_strategy(decimals, rust_decimal::RoundingStrategy::ToZero)
+        };
+        let typed = |id: &Uuid| -> Result<Decimal, FormError> {
+            let text = self.shares.get(id).map_or("", String::as_str);
+            if text.trim().is_empty() {
+                Ok(Decimal::ZERO)
+            } else {
+                amount(text, lang, false)
+            }
+        };
+        let mut parts: Vec<Decimal> = match self.mode {
+            SplitMode::Equal => {
+                let people = count as u32 + u32::from(self.include_me);
+                vec![down(total / Decimal::from(people)); count]
+            }
+            SplitMode::Amounts => {
+                let parts = self
+                    .contacts
+                    .iter()
+                    .map(typed)
+                    .collect::<Result<Vec<_>, _>>()?;
+                if parts.iter().any(|part| part.scale() > decimals) {
+                    return Err(FormError::TooManyDecimals);
+                }
+                parts
+            }
+            SplitMode::Percent => {
+                let percents = self
+                    .contacts
+                    .iter()
+                    .map(typed)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let sum: Decimal = percents.iter().copied().sum();
+                if sum > Decimal::ONE_HUNDRED || (!self.include_me && sum != Decimal::ONE_HUNDRED) {
+                    return Err(FormError::SplitMismatch);
+                }
+                percents
+                    .into_iter()
+                    .map(|percent| down(total * percent / Decimal::ONE_HUNDRED))
+                    .collect()
+            }
+        };
+        let others: Decimal = parts.iter().copied().sum();
+        if others > total {
+            return Err(FormError::SplitMismatch);
+        }
+        let mut mine = total - others;
+        if !self.include_me && !mine.is_zero() {
+            // Montos escritos a mano deben sumar el total; en partes iguales y
+            // porcentajes, lo que sobra es solo redondeo y va al último contacto.
+            if self.mode == SplitMode::Amounts {
+                return Err(FormError::SplitMismatch);
+            }
+            if let Some(last) = parts.last_mut() {
+                *last += mine;
+            }
+            mine = Decimal::ZERO;
+        }
+        Ok((parts, mine))
+    }
+
+    /// Montos calculados para mostrar mientras se llena el formulario: cada
+    /// contacto y, al final, mi parte. Vacío si el reparto aún no es válido.
+    pub fn preview(&self, data: &Data, lang: Lang) -> Vec<(String, String)> {
+        let (Ok(total), Ok(currency)) =
+            (amount(&self.amount, lang, false), currency(&self.currency))
+        else {
+            return Vec::new();
+        };
+        let Ok((parts, mine)) = self.split(total, currency_decimals(&currency), lang) else {
+            return Vec::new();
+        };
+        let money = |value: Decimal| format_money(&Money::new(value, currency.clone()), lang);
+        let mut lines: Vec<(String, String)> = self
+            .contacts
+            .iter()
+            .zip(parts)
+            .map(|(id, part)| {
+                let name = data
+                    .contact(*id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                (name, money(part))
+            })
+            .collect();
+        if self.include_me {
+            lines.push((texts(lang).my_share.to_owned(), money(mine)));
+        }
+        lines
     }
 
     pub fn validate(&self, data: &Data, lang: Lang) -> Result<SharedDraft, FormError> {
@@ -365,16 +576,8 @@ impl SharedExpenseForm {
         let total = amount(&self.amount, lang, false)?;
         let currency = currency(&self.currency)?;
         check_account(data, self.account_id, &currency)?;
-        if self.contacts.is_empty() {
-            return Err(FormError::NameRequired);
-        }
-        let people = self.contacts.len() as u32 + u32::from(self.include_me);
-        let share = (total / Decimal::from(people)).round_dp_with_strategy(
-            currency_decimals(&currency),
-            rust_decimal::RoundingStrategy::ToZero,
-        );
-        let others = share * Decimal::from(self.contacts.len() as u32);
-        let mine = total - others;
+        let (parts, mine) = self.split(total, currency_decimals(&currency), lang)?;
+        let others: Decimal = parts.iter().copied().sum();
         let description = optional_text(&self.description);
         let expense = (self.include_me && !mine.is_zero()).then(|| Transaction {
             meta: meta(None, user_id),
@@ -416,11 +619,13 @@ impl SharedExpenseForm {
         let debts = self
             .contacts
             .iter()
-            .map(|contact_id| Debt {
+            .zip(parts)
+            .filter(|(_, part)| !part.is_zero())
+            .map(|(contact_id, part)| Debt {
                 meta: meta(None, user_id),
                 contact_id: Some(*contact_id),
                 direction: DebtDirection::OwedToMe,
-                principal: share,
+                principal: part,
                 currency: currency.clone(),
                 interest_rate: None,
                 started_on: Some(self.date),
@@ -656,6 +861,10 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 11, 9).unwrap()
     }
 
+    fn day(value: &str) -> NaiveDate {
+        value.parse().unwrap()
+    }
+
     fn data_with_account() -> Data {
         let mut data = Data {
             user_id: USER,
@@ -730,6 +939,120 @@ mod tests {
     }
 
     #[test]
+    fn rehacer_plan_de_cuotas_conserva_lo_pagado() {
+        let mut data = data_with_account();
+        let draft = DebtForm {
+            new_contact: "Ana".into(),
+            principal: "90.000".into(),
+            currency: "CLP".into(),
+            installments: "3".into(),
+            ..DebtForm::new(&data, today())
+        }
+        .validate(&data, Lang::Es)
+        .unwrap();
+        data.debts.push(draft.debt.clone());
+        data.installments.extend(draft.installments.clone());
+        let mut payment = PaymentForm::new(&data, &draft.debt, today(), Lang::Es);
+        payment.amount = "40000".into();
+        data.payments
+            .push(payment.validate(&data, Lang::Es).unwrap().0);
+
+        let mut form = DebtForm::edit(&draft.debt, today(), Lang::Es);
+        assert_eq!(form.pending_hint(&data, Lang::Es).as_deref(), Some("50000"));
+        form.installments = "2".into();
+        let replanned = form.validate(&data, Lang::Es).unwrap();
+        // La primera cuota estaba pagada; la segunda, solo en 10.000; la tercera, nada.
+        assert_eq!(
+            replanned.removed_installments,
+            vec![draft.installments[2].meta.id]
+        );
+        let amounts: Vec<_> = replanned.installments.iter().map(|i| i.amount).collect();
+        assert_eq!(
+            amounts,
+            vec![
+                Decimal::from(30_000),
+                Decimal::from(10_000),
+                Decimal::from(25_000),
+                Decimal::from(25_000)
+            ]
+        );
+        // Las cuotas conservadas vencían el 09/12 y el 09/01: pasan al día anterior a
+        // la primera cuota nueva (09/12), para que los pagos sigan cubriéndolas.
+        let dates: Vec<_> = replanned.installments.iter().map(|i| i.due_on).collect();
+        assert_eq!(
+            dates,
+            vec![
+                day("2026-12-08"),
+                day("2026-12-08"),
+                day("2026-12-09"),
+                day("2027-01-09")
+            ]
+        );
+        assert_eq!(
+            replanned.installments[0].meta.id,
+            draft.installments[0].meta.id
+        );
+        assert_eq!(
+            replanned.installments[1].meta.id,
+            draft.installments[1].meta.id
+        );
+
+        for item in replanned.installments {
+            data.installments.retain(|old| old.meta.id != item.meta.id);
+            data.installments.push(item);
+        }
+        data.installments
+            .retain(|item| !replanned.removed_installments.contains(&item.meta.id));
+        let state = summary(&data, &draft.debt, today()).unwrap();
+        assert_eq!(state.total, Decimal::from(90_000));
+        assert_eq!(state.outstanding, Decimal::from(50_000));
+        assert_eq!(state.installments.iter().filter(|i| i.settled).count(), 2);
+
+        // Se puede repartir otro monto (por ejemplo, con intereses pactados).
+        let mut form = DebtForm::edit(&draft.debt, today(), Lang::Es);
+        form.installments = "1".into();
+        form.pending = "60.000".into();
+        let last = form.validate(&data, Lang::Es).unwrap();
+        assert_eq!(
+            last.installments.last().unwrap().amount,
+            Decimal::from(60_000)
+        );
+        form.pending = "0".into();
+        assert_eq!(
+            form.validate(&data, Lang::Es),
+            Err(FormError::AmountRequired)
+        );
+    }
+
+    #[test]
+    fn rehacer_plan_de_deuda_sin_cuotas() {
+        let mut data = data_with_account();
+        let draft = DebtForm {
+            direction: DebtDirection::IOwe,
+            principal: "1000".into(),
+            currency: "USD".into(),
+            ..DebtForm::new(&data, today())
+        }
+        .validate(&data, Lang::Es)
+        .unwrap();
+        data.debts.push(draft.debt.clone());
+        let mut payment = PaymentForm::new(&data, &draft.debt, today(), Lang::Es);
+        payment.amount = "400".into();
+        data.payments
+            .push(payment.validate(&data, Lang::Es).unwrap().0);
+
+        let mut form = DebtForm::edit(&draft.debt, today(), Lang::Es);
+        form.installments = "3".into();
+        let replanned = form.validate(&data, Lang::Es).unwrap();
+        data.installments.extend(replanned.installments);
+        let state = summary(&data, &draft.debt, today()).unwrap();
+        assert_eq!(state.outstanding, Decimal::from(600));
+        assert_eq!(state.installments.len(), 4);
+        assert!(state.installments[0].settled);
+        assert_eq!(state.next_due.unwrap().1, Decimal::from(200));
+    }
+
+    #[test]
     fn deuda_propia_sin_cuenta_ni_contacto() {
         let data = data_with_account();
         let form = DebtForm {
@@ -796,6 +1119,126 @@ mod tests {
             ..form
         };
         assert!(empty.validate(&data, Lang::Es).is_err());
+    }
+
+    fn shared_with_two(data: &mut Data) -> SharedExpenseForm {
+        for name in ["Ana", "Luis"] {
+            data.contacts.push(
+                ContactForm {
+                    name: name.into(),
+                    ..ContactForm::default()
+                }
+                .validate(USER)
+                .unwrap(),
+            );
+        }
+        SharedExpenseForm {
+            amount: "100".into(),
+            currency: "USD".into(),
+            // La cuenta de ejemplo es en CLP: estos gastos no la mueven.
+            account_id: None,
+            contacts: data.contacts.iter().map(|c| c.meta.id).collect(),
+            ..SharedExpenseForm::new(data, today())
+        }
+    }
+
+    fn principals(draft: &SharedDraft) -> Vec<Decimal> {
+        draft.debts.iter().map(|debt| debt.principal).collect()
+    }
+
+    fn dec(value: &str) -> Decimal {
+        Decimal::from_str(value).unwrap()
+    }
+
+    #[test]
+    fn reparto_por_montos() {
+        let mut data = data_with_account();
+        let mut form = shared_with_two(&mut data);
+        let (ana, luis) = (form.contacts[0], form.contacts[1]);
+        form.mode = SplitMode::Amounts;
+        form.shares = BTreeMap::from([(ana, "30".into()), (luis, "20,5".into())]);
+        let draft = form.validate(&data, Lang::Es).unwrap();
+        assert_eq!(principals(&draft), vec![dec("30"), dec("20.5")]);
+        assert_eq!(draft.expense.unwrap().amount, dec("49.5"));
+        assert_eq!(
+            form.preview(&data, Lang::Es),
+            vec![
+                ("Ana".to_owned(), "30,00 USD".to_owned()),
+                ("Luis".to_owned(), "20,50 USD".to_owned()),
+                ("Mi parte".to_owned(), "49,50 USD".to_owned()),
+            ]
+        );
+
+        // Un contacto sin monto no queda debiendo nada.
+        form.shares.insert(luis, String::new());
+        let draft = form.validate(&data, Lang::Es).unwrap();
+        assert_eq!(principals(&draft), vec![dec("30")]);
+
+        // Más que el total, o sin incluirme y sin sumar el total: no cuadra.
+        form.shares.insert(luis, "80".into());
+        assert_eq!(
+            form.validate(&data, Lang::Es),
+            Err(FormError::SplitMismatch)
+        );
+        assert!(form.preview(&data, Lang::Es).is_empty());
+        form.shares.insert(luis, "50".into());
+        form.include_me = false;
+        assert_eq!(
+            form.validate(&data, Lang::Es),
+            Err(FormError::SplitMismatch)
+        );
+        form.shares.insert(luis, "70".into());
+        let draft = form.validate(&data, Lang::Es).unwrap();
+        assert!(draft.expense.is_none());
+        assert_eq!(principals(&draft), vec![dec("30"), dec("70")]);
+
+        form.shares.insert(luis, "1,234".into());
+        assert_eq!(
+            form.validate(&data, Lang::Es),
+            Err(FormError::TooManyDecimals)
+        );
+    }
+
+    #[test]
+    fn reparto_por_porcentajes() {
+        let mut data = data_with_account();
+        let mut form = shared_with_two(&mut data);
+        let (ana, luis) = (form.contacts[0], form.contacts[1]);
+        form.mode = SplitMode::Percent;
+        form.amount = "10".into();
+        form.shares = BTreeMap::from([(ana, "33,333".into()), (luis, "25".into())]);
+        let draft = form.validate(&data, Lang::Es).unwrap();
+        // Se redondea hacia abajo y lo que sobra queda en mi parte.
+        assert_eq!(principals(&draft), vec![dec("3.33"), dec("2.5")]);
+        assert_eq!(draft.expense.unwrap().amount, dec("4.17"));
+
+        form.shares.insert(luis, "70".into());
+        assert_eq!(
+            form.validate(&data, Lang::Es),
+            Err(FormError::SplitMismatch)
+        );
+
+        // Sin incluirme deben sumar 100 %, y el redondeo va al último.
+        form.include_me = false;
+        form.shares = BTreeMap::from([(ana, "33,33".into()), (luis, "66,67".into())]);
+        let draft = form.validate(&data, Lang::Es).unwrap();
+        assert_eq!(principals(&draft), vec![dec("3.33"), dec("6.67")]);
+        assert_eq!(draft.advance, None);
+        form.shares.insert(luis, "60".into());
+        assert_eq!(
+            form.validate(&data, Lang::Es),
+            Err(FormError::SplitMismatch)
+        );
+    }
+
+    #[test]
+    fn partes_iguales_sin_mi_no_pierden_el_redondeo() {
+        let mut data = data_with_account();
+        let mut form = shared_with_two(&mut data);
+        form.amount = "100,01".into();
+        form.include_me = false;
+        let draft = form.validate(&data, Lang::Es).unwrap();
+        assert_eq!(principals(&draft), vec![dec("50"), dec("50.01")]);
     }
 
     #[test]

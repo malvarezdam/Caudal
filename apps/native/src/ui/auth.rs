@@ -26,6 +26,7 @@ pub struct AuthUi {
     pub code: String,
     pub info: Option<String>,
     pub error: Option<String>,
+    pub show_password: bool,
 }
 
 impl AuthUi {
@@ -116,7 +117,7 @@ fn form(app: &mut CaudalApp, ui: &mut Ui) {
     let submit = match auth.mode {
         Mode::SignIn => {
             widgets::field_label(ui, texts.password);
-            let response = password_field(ui, &mut auth.password, "");
+            let response = password_field(ui, &mut auth.password, "", !auth.show_password);
             response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
         }
         Mode::SignUp | Mode::NewPassword => {
@@ -128,9 +129,9 @@ fn form(app: &mut CaudalApp, ui: &mut Ui) {
                     texts.new_password
                 },
             );
-            password_field(ui, &mut auth.password, "");
+            password_field(ui, &mut auth.password, "", !auth.show_password);
             widgets::field_label(ui, texts.password_repeat);
-            let response = password_field(ui, &mut auth.repeat, "");
+            let response = password_field(ui, &mut auth.repeat, "", !auth.show_password);
             response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
         }
         Mode::RecoverEmail => false,
@@ -141,6 +142,9 @@ fn form(app: &mut CaudalApp, ui: &mut Ui) {
         }
     };
 
+    if matches!(auth.mode, Mode::SignIn | Mode::SignUp | Mode::NewPassword) {
+        ui.checkbox(&mut auth.show_password, texts.show_password);
+    }
     ui.add_space(6.0);
     error_label(ui, &auth.error);
     if let Some(info) = &auth.info {

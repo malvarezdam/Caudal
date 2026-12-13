@@ -456,6 +456,9 @@ impl<S: LocalStore> AppCore<S> {
         for installment in &draft.installments {
             self.save(Table::DebtInstallments, installment).await?;
         }
+        for id in &draft.removed_installments {
+            self.delete(Table::DebtInstallments, *id).await?;
+        }
         if let Some(movement) = &draft.movement {
             self.save(Table::Transactions, movement).await?;
         }

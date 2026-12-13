@@ -131,6 +131,9 @@ pub struct CaudalApp {
     pub cache: crate::cache::ViewCache,
     pub report_period: caudal_app_state::analysis::Period,
     pub report_table: bool,
+    /// Mes que muestra el calendario de periódicos; `None` muestra la lista.
+    pub calendar_month: Option<chrono::NaiveDate>,
+    pub calendar_day: Option<chrono::NaiveDate>,
     pub shots: Option<crate::shots::ShotScript>,
     /// Con PIN definido, la app abre bloqueada.
     pub locked: bool,
@@ -148,6 +151,7 @@ impl CaudalApp {
         crate::ui::theme::install(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         crate::files::init(&cc.egui_ctx);
+        crate::android::set_context(&cc.egui_ctx);
         let prefs = Prefs::load(&platform);
         caudal_app_state::privacy::set_private(prefs.private);
         let locked = prefs.pin_hash.is_some();
@@ -182,6 +186,8 @@ impl CaudalApp {
             cache: Default::default(),
             report_period: caudal_app_state::analysis::period_containing(today(), false),
             report_table: false,
+            calendar_month: None,
+            calendar_day: None,
             shots: crate::shots::ShotScript::from_env(),
             locked,
             pin_entry: String::new(),
@@ -526,6 +532,39 @@ impl CaudalApp {
         self.limit = PAGE_SIZE;
     }
 
+    /// "Atrás" de Android: cierra el diálogo o vuelve un paso; en el inicio, sale.
+    fn go_back(&mut self) {
+        use crate::ui::auth::Mode;
+        if self.dialog.is_some() {
+            self.dialog = None;
+            return;
+        }
+        let main = matches!(self.session, Session::SignedIn { .. })
+            && !self.locked
+            && self.onboarding.is_none();
+        if main {
+            match self.page {
+                Page::Home => crate::android::send_to_back(),
+                Page::Investments
+                | Page::Reports
+                | Page::Plans
+                | Page::Debts
+                | Page::Recurring
+                | Page::Categories
+                | Page::Rules
+                | Page::Activity
+                | Page::Trash => self.go(Page::Settings),
+                _ => self.go(Page::Home),
+            }
+        } else if matches!(self.session, Session::SignedOut) && self.auth.mode != Mode::SignIn {
+            self.auth.mode = Mode::SignIn;
+            self.auth.error = None;
+            self.auth.info = None;
+        } else {
+            crate::android::send_to_back();
+        }
+    }
+
     fn main_ui(&mut self, ui: &mut Ui) {
         let wide = ui.available_width() >= 720.0;
         if wide {
@@ -609,6 +648,9 @@ impl eframe::App for CaudalApp {
         let ctx = ui.ctx().clone();
         widgets::reset_numeric_fields(&ctx);
         self.handle_events(&ctx);
+        if crate::android::take_back_pressed() {
+            self.go_back();
+        }
         let insets = crate::android::safe_area(&ctx);
         let full = ui.max_rect();
         let inner = egui::Rect::from_min_max(

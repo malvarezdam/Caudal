@@ -35,3 +35,6 @@ pub const COMMON_CURRENCIES: [&str; 14] = [
     "USD", "EUR", "CLP", "ARS", "MXN", "COP", "PEN", "BRL", "UYU", "GBP", "JPY", "CAD", "BTC",
     "ETH",
 ];
+
+/// Versión de la app: la del workspace (`Cargo.toml` raíz).
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

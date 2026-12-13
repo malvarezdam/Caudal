@@ -11,7 +11,7 @@ use caudal_core::model::{
 };
 use caudal_core::money::{Currency, Money};
 use caudal_core::recurrence::{monthly_equivalent, next_occurrence, occurrences_between};
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -250,14 +250,35 @@ pub struct UpcomingDay {
 }
 
 /// Periódicos y vencimientos de deudas desde hoy hasta `days` días después.
+/// Lo vencido antes de hoy aparece hoy, para no olvidarlo.
 pub fn upcoming(data: &Data, today: NaiveDate, days: u64, lang: Lang) -> Vec<UpcomingDay> {
-    let t = texts(lang);
     let end = today.checked_add_days(Days::new(days)).unwrap_or(today);
+    scheduled(data, today, end, today, true, lang)
+        .into_iter()
+        .map(|(date, items)| UpcomingDay {
+            date,
+            date_text: format_date(date, lang),
+            items,
+        })
+        .collect()
+}
+
+/// Periódicos sin confirmar y cuotas sin pagar entre `from` y `to`, por día.
+/// Con `overdue_today`, lo vencido antes de `today` se muestra en `today`.
+fn scheduled(
+    data: &Data,
+    from: NaiveDate,
+    to: NaiveDate,
+    today: NaiveDate,
+    overdue_today: bool,
+    lang: Lang,
+) -> BTreeMap<NaiveDate, Vec<UpcomingItem>> {
+    let t = texts(lang);
     let mut by_day: BTreeMap<NaiveDate, Vec<UpcomingItem>> = BTreeMap::new();
 
     for rule in data.rules.iter().filter(|rule| rule.active) {
         let (value, tone) = signed(rule.kind, rule.amount);
-        for date in occurrences_between(rule, today, end) {
+        for date in occurrences_between(rule, from, to) {
             let id = caudal_core::recurrence::occurrence_id(rule.meta.id, date);
             // Lo ya registrado o confirmado no se anuncia otra vez.
             if data
@@ -305,9 +326,8 @@ pub fn upcoming(data: &Data, today: NaiveDate, days: u64, lang: Lang) -> Vec<Upc
                 .collect()
         };
         for (date, value, detail) in dues {
-            // Lo vencido aparece hoy, para no olvidarlo.
-            let shown = date.max(today);
-            if shown > end {
+            let shown = if overdue_today { date.max(today) } else { date };
+            if shown < from || shown > to {
                 continue;
             }
             by_day.entry(shown).or_default().push(UpcomingItem {
@@ -320,13 +340,88 @@ pub fn upcoming(data: &Data, today: NaiveDate, days: u64, lang: Lang) -> Vec<Upc
     }
 
     by_day
-        .into_iter()
-        .map(|(date, items)| UpcomingDay {
-            date,
-            date_text: format_date(date, lang),
-            items,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalendarDay {
+    pub date: NaiveDate,
+    pub day: u32,
+    /// `false` para los días del mes anterior o siguiente que completan la semana.
+    pub in_month: bool,
+    pub today: bool,
+    /// Marca del día: `None` si no hay nada; `Negative` si algo está vencido.
+    pub marker: Option<Tone>,
+    pub items: Vec<UpcomingItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonthCalendar {
+    /// Primer día del mes mostrado.
+    pub month: NaiveDate,
+    /// "diciembre 2026".
+    pub title: String,
+    pub weekdays: [&'static str; 7],
+    /// Semanas de lunes a domingo, siempre completas.
+    pub weeks: Vec<Vec<CalendarDay>>,
+}
+
+/// Primer día del mes `delta` meses antes o después del de `date`.
+pub fn shift_month(date: NaiveDate, delta: i32) -> NaiveDate {
+    let first = date.with_day(1).unwrap_or(date);
+    let months = Months::new(delta.unsigned_abs());
+    if delta >= 0 {
+        first.checked_add_months(months)
+    } else {
+        first.checked_sub_months(months)
+    }
+    .unwrap_or(first)
+}
+
+/// Cuadrícula del mes de `month` con los periódicos y vencimientos de cada día.
+/// A diferencia de la lista de próximos, cada cosa aparece en su fecha real.
+pub fn month_calendar(
+    data: &Data,
+    month: NaiveDate,
+    today: NaiveDate,
+    lang: Lang,
+) -> MonthCalendar {
+    let t = texts(lang);
+    let first = shift_month(month, 0);
+    let last = shift_month(first, 1).pred_opt().unwrap_or(first);
+    let start = first - Days::new(u64::from(first.weekday().num_days_from_monday()));
+    let end = last + Days::new(u64::from(6 - last.weekday().num_days_from_monday()));
+    let mut items = scheduled(data, start, end, today, false, lang);
+    let weeks = start
+        .iter_days()
+        .take_while(|date| *date <= end)
+        .map(|date| {
+            let items = items.remove(&date).unwrap_or_default();
+            let marker = if items.is_empty() {
+                None
+            } else if items.iter().any(|item| item.detail == t.overdue) {
+                Some(Tone::Negative)
+            } else {
+                Some(Tone::Neutral)
+            };
+            CalendarDay {
+                date,
+                day: date.day(),
+                in_month: date.month() == first.month(),
+                today: date == today,
+                marker,
+                items,
+            }
         })
-        .collect()
+        .collect::<Vec<_>>()
+        .chunks(7)
+        .map(<[CalendarDay]>::to_vec)
+        .collect();
+    MonthCalendar {
+        month: first,
+        title: format!("{} {}", t.month_long(first.month()), first.year()),
+        weekdays: t.weekdays_short(),
+        weeks,
+    }
 }
 
 #[cfg(test)]
@@ -415,6 +510,34 @@ mod tests {
                 ("2026-12-05".to_owned(), vec!["Periódicos"]),
             ]
         );
+
+        // En el calendario mensual, la cuota vencida queda en su fecha real.
+        let calendar = month_calendar(&data, day("2026-11-20"), day("2026-11-09"), Lang::Es);
+        assert_eq!(calendar.title, "noviembre 2026");
+        assert_eq!(calendar.weekdays[0], "lu");
+        // Noviembre de 2026 empieza en domingo: la cuadrícula va del 26/10 al 06/12.
+        assert_eq!(calendar.weeks.len(), 6);
+        assert!(calendar.weeks.iter().all(|week| week.len() == 7));
+        assert_eq!(calendar.weeks[0][0].date, day("2026-10-26"));
+        assert!(!calendar.weeks[0][0].in_month);
+        assert_eq!(calendar.weeks[5][6].date, day("2026-12-06"));
+        let cell = |date: &str| {
+            calendar
+                .weeks
+                .iter()
+                .flatten()
+                .find(|cell| cell.date == day(date))
+                .unwrap()
+        };
+        assert_eq!(cell("2026-11-01").marker, Some(Tone::Negative));
+        assert_eq!(cell("2026-11-01").items[0].detail, "Vencida");
+        assert_eq!(cell("2026-11-05").marker, Some(Tone::Neutral));
+        assert!(cell("2026-11-09").today && cell("2026-11-09").items.is_empty());
+        // Los días de diciembre que completan la semana también muestran lo suyo.
+        assert_eq!(cell("2026-12-01").items[0].detail, "Cuota");
+
+        assert_eq!(shift_month(day("2026-01-31"), -1), day("2025-12-01"));
+        assert_eq!(shift_month(day("2026-12-15"), 1), day("2027-01-01"));
     }
 
     #[test]
