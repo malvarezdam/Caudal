@@ -11,6 +11,10 @@ ignore = [
     # ttf-parser 0.25.1 viene por winit -> sctk-adwaita -> ab_glyph (solo en Linux/Wayland).
     # Caudal compila para Windows, Android y Web, y eframe 0.37 usa winit 0.30.
     { id = "RUSTSEC-2026-0192", reason = "Dependencia transitiva de winit 0.30 (sctk-adwaita en Wayland); no hay reemplazo publicado en winit 0.30." },
+    # chrono 0.4 quedó sin mantenimiento (2026), sin vulnerabilidades conocidas. Caudal lo usa en
+    # todo el dominio (fechas de movimientos, cuotas y periódicos); cambiarlo por jiff o time es una
+    # migración propia, no un arreglo del CI.
+    { id = "RUSTSEC-2026-0543", reason = "chrono sin mantenimiento pero sin vulnerabilidades; migrar a jiff o time queda como tarea aparte." },
 ]
 
 [licenses]
