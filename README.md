@@ -74,4 +74,4 @@ El plan del proyecto está en [docs/ROADMAP.md](docs/ROADMAP.md), y el detalle d
 
 ## Estado
 
-Las fases 0 a 14 están implementadas. Falta lo que solo puede hacer el dueño del proyecto antes de abrir el registro: probar en un teléfono real, configurar el correo de Supabase y completar los ensayos. La lista está en [docs/LANZAMIENTO.md](docs/LANZAMIENTO.md).
+**Versión 1.0.** Las fases 0 a 14 están implementadas. Falta lo que solo puede hacer el dueño del proyecto antes de abrir el registro: probar en un teléfono real, configurar el correo de Supabase y completar los ensayos. La lista está en [docs/LANZAMIENTO.md](docs/LANZAMIENTO.md).

@@ -405,7 +405,7 @@ checksum = "bbbad30e4b4c14a39e3cc8aed085a12a327257c316619c93581e017bc52be591"
 
 [[package]]
 name = "caudal-app-state"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "caudal-core",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "caudal-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "proptest",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "caudal-native"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "caudal-app-state",
  "caudal-store-sqlite",
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "caudal-price-worker"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "caudal-core",
  "chrono",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "caudal-store-idb"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "caudal-sync",
  "rexie",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "caudal-store-sqlite"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "caudal-sync",
  "pollster 1.0.1",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "caudal-supabase"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "caudal-core",
  "caudal-store-sqlite",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "caudal-sync"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "caudal-core",
  "pollster 1.0.1",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "caudal-web"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "caudal-app-state",
  "caudal-store-idb",
